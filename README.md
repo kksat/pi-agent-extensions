@@ -13,6 +13,7 @@ A collection of custom [pi](https://pi.dev) packages, each installable separatel
 | [`packages/calm`](./packages/calm) | Calm mode: conversation-only transcript presentation with an animated working boat |
 | [`packages/cmux-notify`](./packages/cmux-notify) | Notify cmux when a turn settles and the user needs to act |
 | [`packages/tmux-attention`](./packages/tmux-attention) | Mark tmux window names when Pi needs attention; clear on selection or focus |
+| [`packages/review-nvim`](./packages/review-nvim) | Send review comments from nvim to pi's input box — a Neovim companion to the terminal package |
 | [`packages/tokens-per-minute`](./packages/tokens-per-minute) | Show tokens per minute in the bottom status bar |
 | [`packages/conversation-editor`](./packages/conversation-editor) | Open the whole conversation in an external editor (ctrl+alt+g) |
 
@@ -36,6 +37,10 @@ pi install ~/dev/pi-agent-extensions/packages/conversation-editor
 To use Rex instead of tmux, install `packages/worktree-rex` in place of
 `packages/worktree`. Don't enable both: they register the same commands and
 tools. See the [worktree-rex installation guide](./packages/worktree-rex/README.md#install).
+
+`packages/review-nvim` is a Neovim plugin, not a pi package — it is installed
+with lazy.nvim from the checkout instead of `pi install`. See its
+[README](./packages/review-nvim).
 
 Local path installs are not copied — edits to the files take effect on the next pi start (or `/reload`).
 

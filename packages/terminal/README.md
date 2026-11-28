@@ -111,7 +111,7 @@ From a shell inside a terminal:
 printf 'Review src/app.ts:42\n' | nc -U "$PI_TERMINAL_SOCK"
 ```
 
-From nvim, use the companion plugin [pi-review.nvim](https://github.com/kksat/pi-review-nvim) (local checkout: `~/dev/pi-review-nvim`). The core of it:
+From nvim, use the companion plugin [pi-review.nvim](../review-nvim) (local checkout: `~/dev/pi-agent-extensions/packages/review-nvim`). The core of it:
 
 ```lua
 local chan = vim.fn.sockconnect("pipe", os.getenv("PI_TERMINAL_SOCK"), { rpc = false })
