@@ -115,4 +115,4 @@ The [pi-terminal extension](https://github.com/kksat/pi-agent-extensions/tree/ma
 
 ## License
 
-MIT
+GPL-3.0-only. See the repository's [LICENSE](../../LICENSE).
