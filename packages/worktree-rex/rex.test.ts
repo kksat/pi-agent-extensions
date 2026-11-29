@@ -19,16 +19,19 @@ const target = { sessionId: "session:host", windowId: "window:topic", blockId: "
 function server() {
 	const calls: string[][] = [];
 	const windows = new Map<string, { session: string; cwd: string; block: string; host?: string }>();
-	const state = { session: "session:host" as string | undefined, endpoint: "unix:///tmp/rex-test.sock", active: "window:keep", fail: "" };
+	const state = { session: "session:host" as string | undefined, endpoint: "unix:///tmp/rex-test.sock", active: "window:keep", fail: "", stale: "" };
 	const run: RexRun = async (args) => {
 		calls.push(args);
 		if (state.fail && args.join(" ").includes(state.fail)) throw new Error("denied");
 		const option = (name: string) => args[args.indexOf(name) + 1];
 		if (args[0] === "whoami") return JSON.stringify({ endpoint: state.endpoint, session_id: state.session, host_id: "local" });
-		if (args[0] === "ls") return JSON.stringify({ sessions: [...new Set(["session:host", ...[...windows.values()].map((w) => w.session)])].map((session_id) => ({ session_id })) });
-		if (args[0] === "session") return JSON.stringify({ session_id: args[2], active_window_id: state.active,
-			windows: [...windows].filter(([, w]) => w.session === args[2]).map(([window_id, w]) => ({ window_id,
-				layers: [{ blocks: [{ block_id: w.block, creator_name: "com.superlogical.terminal", host_id: w.host ?? "local" }] }] })) });
+		if (args[0] === "ls") return JSON.stringify({ sessions: [...new Set(["session:host", state.stale, ...[...windows.values()].map((w) => w.session)])].filter(Boolean).map((session_id) => ({ session_id })) });
+		if (args[0] === "session") {
+			// Like the real server: a session with no windows left has no `windows` key at all.
+			const list = [...windows].filter(([, w]) => w.session === args[2]).map(([window_id, w]) => ({ window_id,
+				layers: [{ blocks: [{ block_id: w.block, creator_name: "com.superlogical.terminal", host_id: w.host ?? "local" }] }] }));
+			return JSON.stringify({ session_id: args[2], active_window_id: state.active, ...(list.length ? { windows: list } : {}) });
+		}
 		if (args[0] === "block") {
 			const window = [...windows.values()].find((w) => w.block === option("-b"));
 			return JSON.stringify({ foreground: { cwd: window?.cwd } });
@@ -108,6 +111,16 @@ test("discovery ignores directories on remote hosts", async () => {
 	const f = server();
 	f.windows.set("window:remote", { session: "session:host", cwd: "/tmp/repo-topic", block: "block:remote", host: "remote" });
 	assert.equal(await f.terminal.find("/tmp/repo-topic"), undefined);
+});
+
+test("a session with all windows closed is listed but has no windows; discovery skips it", async () => {
+	const f = server();
+	f.state.stale = "session:stale";
+	f.windows.set("window:discovered", { session: "session:host", cwd: "/tmp/repo-topic/src", block: "block:found" });
+	// `rex ls` lists session:stale; its inspect result has no `windows` key. Before the guard this
+	// threw "session.windows is not iterable" inside argument completion and crashed pi.
+	const found = await f.terminal.find("/tmp/repo-topic");
+	assert.equal(found?.windowId, "window:discovered");
 });
 
 test("cleanup closes only owned tabs across sessions and never kills a shared session", async () => {

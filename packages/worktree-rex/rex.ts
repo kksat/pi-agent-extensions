@@ -21,7 +21,7 @@ interface RexWindow {
 	window_id: string;
 	layers: Array<{ blocks: RexBlock[] }>;
 }
-interface RexSession { session_id: string; active_window_id?: string; windows: RexWindow[] }
+interface RexSession { session_id: string; active_window_id?: string; windows?: RexWindow[] }
 interface RexIdentity { endpoint: string; host_id: string; session_id?: string }
 interface LocatedWindow extends TerminalTarget { paths: string[]; blockIds: string[] }
 
@@ -68,7 +68,10 @@ export class RexTerminal implements WorktreeTerminal {
 		const windows: LocatedWindow[] = [];
 		for (const { session_id } of sessions) {
 			const session = await this.json<RexSession>(["session", "inspect", session_id, "--json"]);
-			for (const window of session.windows) {
+			// Rex lists a session whose windows are all closed but omits `windows` from its inspect
+			// result. A stale session like that must not crash discovery — which runs inside argument
+			// completion, so the TypeError took the whole pi process down with it.
+			for (const window of session.windows ?? []) {
 				const blocks = window.layers.flatMap((layer) => layer.blocks)
 					.filter((block) => block.creator_name === "com.superlogical.terminal" && block.host_id === identity.host_id);
 				const paths: string[] = [];
