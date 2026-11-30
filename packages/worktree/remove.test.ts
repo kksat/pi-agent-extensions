@@ -232,3 +232,44 @@ test("slash-command removal uses the same window cleanup", async (t) => {
 	assert.equal(fs.existsSync(f.checkout), false);
 	assert.ok(messages.some((message) => message.includes("Successfully removed")));
 });
+
+async function waitForTmuxClose(f: NonNullable<ReturnType<typeof fixture>>, window: string): Promise<void> {
+	const deadline = Date.now() + 2000;
+	while (f.exists(window)) {
+		if (Date.now() > deadline) throw new Error("window was not closed in time");
+		await new Promise((resolve) => setTimeout(resolve, 10));
+	}
+}
+
+test("slash-command close removes the worktree it runs in and closes its window after cleanup", async (t) => {
+	const f = fixture(t);
+	if (!f) return;
+	const window = f.newWindow("wt:topic");
+	const messages: string[] = [];
+	await f.commands.get("worktree")!.handler("close", {
+		cwd: f.checkout,
+		hasUI: true,
+		ui: { confirm: async () => true, notify: (message: string) => messages.push(message) },
+	} as ExtensionCommandContext);
+	// Cleanup runs to completion first; the window close is a detached process.
+	assert.equal(fs.existsSync(f.checkout), false);
+	assert.equal(f.git("branch", "--list", "topic"), "", "branch must be deleted");
+	await waitForTmuxClose(f, window);
+	assert.equal(f.tmux("has-session", "-t", "host").status, 0, "the parent session must survive");
+	assert.ok(messages.some((message) => message.includes("Closed worktree")));
+});
+
+test("close outside any worktree only reports an error", async (t) => {
+	const f = fixture(t);
+	if (!f) return;
+	const window = f.newWindow("wt:topic");
+	const messages: string[] = [];
+	await f.commands.get("worktree")!.handler("close", {
+		cwd: f.root,
+		hasUI: true,
+		ui: { confirm: async () => true, notify: (message: string) => messages.push(message) },
+	} as ExtensionCommandContext);
+	assert.ok(messages.some((message) => /Not inside a worktree/.test(message)));
+	assert.equal(f.exists(window), true, "no window may be closed");
+	assert.equal(fs.existsSync(f.checkout), true);
+});

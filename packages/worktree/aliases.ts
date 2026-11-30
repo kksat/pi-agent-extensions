@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-export const WORKTREE_SUBCOMMANDS = ["create", "list", "sessions", "clean", "remove", "rename", "switch", "rebase", "tip", "pr", "help"] as const;
+export const WORKTREE_SUBCOMMANDS = ["create", "list", "sessions", "clean", "remove", "close", "rename", "switch", "rebase", "tip", "pr", "help"] as const;
 export type WorktreeSubcommand = typeof WORKTREE_SUBCOMMANDS[number];
 export type CommandAliasTarget = "worktree" | WorktreeSubcommand;
 export type SubcommandAliases = Readonly<Record<string, WorktreeSubcommand>>;

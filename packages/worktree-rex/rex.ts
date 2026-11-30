@@ -2,12 +2,33 @@
 SPDX-FileCopyrightText: 2026 Kirill Satarin (@kksat)
 */
 
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { realpathSync } from "node:fs";
 import * as path from "node:path";
 import type { TerminalTarget, WorktreeTerminal } from "../worktree/terminal.ts";
 
 export type RexRun = (args: string[], signal?: AbortSignal) => Promise<string>;
+
+/**
+ * Fire-and-forget Rex invocation that survives the caller's death: the spawned
+ * process is detached into its own session, so closing the caller's own tab
+ * cannot cancel it. delayMs postpones the run, giving the caller a grace period.
+ */
+export type RexDetach = (args: string[], delayMs?: number) => void;
+
+/** How long the caller keeps its own tab, so it can render its final notice. */
+const SELF_CLOSE_GRACE_MS = 1000;
+
+const shellQuote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
+
+const detachRex: RexDetach = (args, delayMs = 0) => {
+	if (delayMs > 0) {
+		const script = `sleep ${delayMs / 1000}; exec ${["rex", "--autostart=false", ...args].map(shellQuote).join(" ")}`;
+		spawn("sh", ["-c", script], { detached: true, stdio: "ignore" }).unref();
+		return;
+	}
+	spawn("rex", ["--autostart=false", ...args], { detached: true, stdio: "ignore" }).unref();
+};
 
 const runRex: RexRun = (args, signal) => new Promise((resolve, reject) => {
 	execFile("rex", ["--autostart=false", ...args], { encoding: "utf8", timeout: 15_000, maxBuffer: 8 * 1024 * 1024, signal }, (error, stdout, stderr) => {
@@ -45,10 +66,12 @@ export class RexTerminal implements WorktreeTerminal {
 
 	private run: RexRun;
 	private env: NodeJS.ProcessEnv;
+	private detach: RexDetach;
 
-	constructor(run: RexRun = runRex, env: NodeJS.ProcessEnv = process.env) {
+	constructor(run: RexRun = runRex, env: NodeJS.ProcessEnv = process.env, detach: RexDetach = detachRex) {
 		this.run = run;
 		this.env = env;
+		this.detach = detach;
 	}
 
 	private async json<T>(args: string[], signal?: AbortSignal): Promise<T> {
@@ -145,6 +168,17 @@ export class RexTerminal implements WorktreeTerminal {
 		}
 		for (const window of windows) {
 			await this.run(["window", "close", "-s", window.sessionId, window.windowId]);
+		}
+	}
+
+	async closeIncludingSelf(worktreePath: string, recorded?: TerminalTarget): Promise<void> {
+		const windows = (await this.windows()).filter((window) => this.matches(window, worktreePath, recorded));
+		const own = this.env.REX_BLOCK ?? "";
+		for (const window of windows) {
+			// Cleanup already finished, so other tabs close right away; the caller's
+			// own tab goes last, after a grace period, so it can finish reporting.
+			this.detach(["window", "close", "-s", window.sessionId, window.windowId],
+				window.blockIds.includes(own) ? SELF_CLOSE_GRACE_MS : 0);
 		}
 	}
 

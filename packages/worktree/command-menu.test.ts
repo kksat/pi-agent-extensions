@@ -31,7 +31,7 @@ function fixture(t: TestContext, bindings: KeybindingsConfig = {}) {
 		onSelect: (command) => { selected.push(command); },
 		onCancel: () => { cancelled++; },
 		requestRender: () => { renders++; },
-		maxVisible: 11,
+		maxVisible: 12,
 	});
 	menu.focused = true;
 	return { menu, selected, cancelled: () => cancelled, renders: () => renders };
@@ -50,7 +50,7 @@ function text(menu: WorktreeCommandMenu): string {
 
 test("blank menu shows every command and still supports selection without typing", (t) => {
 	const f = fixture(t);
-	for (const label of ["Create", "List", "Browse sessions", "Switch", "Rebase", "Tip", "Create PR", "Rename", "Remove", "Clean", "Help"]) {
+	for (const label of ["Create", "List", "Browse sessions", "Switch", "Rebase", "Tip", "Create PR", "Rename", "Remove", "Close current", "Clean", "Help"]) {
 		assert.ok(text(f.menu).includes(label), label);
 	}
 	f.menu.handleInput(down);

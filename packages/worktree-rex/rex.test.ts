@@ -12,11 +12,11 @@ import { fileURLToPath } from "node:url";
 import { DefaultResourceLoader, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import registerWorktree from "../worktree/index.ts";
 import extension from "./index.ts";
-import { RexTerminal, type RexRun } from "./rex.ts";
+import { RexTerminal, type RexDetach, type RexRun } from "./rex.ts";
 
 const target = { sessionId: "session:host", windowId: "window:topic", blockId: "block:topic" };
 
-function server() {
+function server(detach?: RexDetach) {
 	const calls: string[][] = [];
 	const windows = new Map<string, { session: string; cwd: string; block: string; host?: string }>();
 	const state = { session: "session:host" as string | undefined, endpoint: "unix:///tmp/rex-test.sock", active: "window:keep", fail: "", stale: "" };
@@ -46,7 +46,9 @@ function server() {
 		if (args[0] === "window" && args[1] === "close") windows.delete(args[args.length - 1]);
 		return "";
 	};
-	return { calls, windows, state, run, terminal: new RexTerminal(run, { REX_SESSION: "session:host", REX_BLOCK: "block:keep" }) };
+	const detached: Array<{ args: string[]; delayMs?: number }> = [];
+	return { calls, windows, state, run, detached, terminal: new RexTerminal(run, { REX_SESSION: "session:host", REX_BLOCK: "block:keep" },
+		detach ?? ((args, delayMs) => detached.push({ args, delayMs }))) };
 }
 
 test("spawn creates a background Rex tab with argv-safe pi name, cwd, and no prompt", async () => {
@@ -142,6 +144,22 @@ test("cleanup refuses to close this agent's tab and propagates server failures",
 	await assert.rejects(f.terminal.close("/tmp/repo-topic"), /denied/);
 	f.state.fail = "block call";
 	await assert.rejects(f.terminal.close("/tmp/repo-topic"), /denied/);
+});
+
+test("closeIncludingSelf detaches every tab close, keeping the caller's own tab for last", async () => {
+	const f = server();
+	f.windows.set("window:self", { session: "session:host", cwd: "/tmp/repo-topic", block: "block:keep" });
+	f.windows.set("window:extra", { session: "session:other", cwd: "/tmp/repo-topic/src", block: "block:extra" });
+	await f.terminal.closeIncludingSelf("/tmp/repo-topic");
+	// Detached closes bypass the server stub: nothing is closed synchronously.
+	assert.equal(f.windows.size, 2);
+	assert.deepEqual(f.detached.map((call) => call.args[call.args.length - 1]), ["window:self", "window:extra"]);
+	assert.deepEqual(f.detached.map((call) => call.args.slice(0, 4)), [
+		["window", "close", "-s", "session:host"],
+		["window", "close", "-s", "session:other"],
+	]);
+	assert.ok((f.detached[0].delayMs ?? 0) > 0, "the caller's own tab closes after a grace period");
+	assert.equal(f.detached[1].delayMs, 0, "other tabs close without delay");
 });
 
 test("rename targets stable session and window IDs", async () => {
@@ -275,6 +293,48 @@ test("remove aborts on Rex cleanup failure and preserves checkout, branch, and r
 	assert.equal(fs.existsSync(f.checkout), true);
 	assert.ok(f.registry().worktrees.topic);
 	assert.ok(f.git("rev-parse", "--verify", "refs/heads/topic"));
+});
+
+test("close from inside the worktree removes it and detaches its Rex tab for closing", async (t) => {
+	const f = fixture(t);
+	await f.invoke("worktree_create", { branchName: "topic" });
+	const messages: string[] = [];
+	await f.commands.get("worktree")!.handler("close", {
+		cwd: f.checkout,
+		mode: "print",
+		ui: { confirm: async () => true, notify: (message: string) => messages.push(message) },
+	} as unknown as ExtensionCommandContext);
+	assert.equal(fs.existsSync(f.checkout), false);
+	assert.notEqual(spawnSync("git", ["-C", f.root, "rev-parse", "--verify", "refs/heads/topic"]).status, 0, "branch must be deleted");
+	assert.deepEqual(f.registry().worktrees, {});
+	assert.equal(f.registry().known[0].path, f.checkout, "session history remains reachable");
+	assert.deepEqual(f.detached, [{ args: ["window", "close", "-s", "session:host", "window:topic"], delayMs: 0 }]);
+	assert.ok(messages.some((message) => message.includes("Closed worktree")));
+});
+
+test("close confirms before removing anything and cancels cleanly", async (t) => {
+	const f = fixture(t);
+	await f.invoke("worktree_create", { branchName: "topic" });
+	await f.commands.get("worktree")!.handler("close", {
+		cwd: f.checkout,
+		mode: "print",
+		ui: { confirm: async () => false, notify: () => {} },
+	} as unknown as ExtensionCommandContext);
+	assert.equal(fs.existsSync(f.checkout), true);
+	assert.ok(f.registry().worktrees.topic);
+	assert.equal(f.detached.length, 0);
+});
+
+test("close outside any worktree reports how to use it", async (t) => {
+	const f = fixture(t);
+	const messages: string[] = [];
+	await f.commands.get("worktree")!.handler("close", {
+		cwd: f.root,
+		mode: "print",
+		ui: { confirm: async () => true, notify: (message: string) => messages.push(message) },
+	} as unknown as ExtensionCommandContext);
+	assert.ok(messages.some((message) => /Not inside a worktree/.test(message)));
+	assert.equal(f.detached.length, 0);
 });
 
 test("switching an external or primary checkout never opts it into destructive clean", async (t) => {

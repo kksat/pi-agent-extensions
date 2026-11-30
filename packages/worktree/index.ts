@@ -19,6 +19,7 @@ SPDX-FileCopyrightText: 2026 Kirill Satarin (@kksat)
  *                                     and filter by branch or worktree name. Outside a git repo, opens the usual session list.
  *   /worktree clean                   - Clean up all managed worktrees and their branches
  *   /worktree remove [branch]         - Remove a specific worktree and delete its branch
+ *   /worktree close [branch]          - Remove the current worktree from within itself and close its tab
  *   /worktree rename [old] [new]      - Rename a worktree's branch
  *   /worktree switch [branch]         - Switch/attach to a worktree's tmux window or session
  *   /worktree rebase [branch]         - Rebase local main/master onto current/selected topic worktree; Pi resolves conflicts
@@ -542,12 +543,26 @@ const WORKTREE_REGISTRY_FILE = terminal?.registryFile ?? "worktrees.json";
 	/** Close worktree windows by ID; never kill the shared session that hosts them. */
 	async function closeWorktreeTmuxWindows(worktreePath: string, record?: ManagedRecord): Promise<void> {
 		if (terminal) return terminal.close(worktreePath, record?.terminal);
+		for (const windowId of await findWorktreeTmuxWindowIds(worktreePath, record)) {
+			const result = await exec("tmux", ["kill-window", "-t", windowId]);
+			// A window may have exited between discovery and cleanup.
+			if (result.exitCode !== 0 && await checkTmuxWindowExists(windowId)) {
+				throw new Error(`Cannot close tmux window ${windowId}: ${result.stderr || result.stdout}`);
+			}
+		}
+	}
+
+	/**
+	 * tmux window IDs that belong to a worktree checkout: panes running inside
+	 * it, or the window the registry recorded at creation.
+	 */
+	async function findWorktreeTmuxWindowIds(worktreePath: string, record?: ManagedRecord): Promise<string[]> {
 		const panes = await exec("tmux", [
 			"list-panes", "-a", "-F", "#{window_id}\t#{session_name}\t#{window_name}\t#{pane_current_path}",
 		]);
 		if (panes.exitCode !== 0) {
 			// No tmux installation/server means there are no windows to close.
-			if (!(await isTmuxAvailable()) || /no server running|No such file or directory/i.test(panes.stderr)) return;
+			if (!(await isTmuxAvailable()) || /no server running|No such file or directory/i.test(panes.stderr)) return [];
 			throw new Error(`Cannot list tmux windows: ${panes.stderr || panes.stdout}`);
 		}
 
@@ -567,14 +582,32 @@ const WORKTREE_REGISTRY_FILE = terminal?.registryFile ?? "worktrees.json";
 				record.tmuxSession === sessionName;
 			if (inWorktree || recordedWindow || dedicatedSession) windows.add(windowId);
 		}
+		return [...windows];
+	}
 
-		for (const windowId of windows) {
-			const result = await exec("tmux", ["kill-window", "-t", windowId]);
-			// A window may have exited between discovery and cleanup.
-			if (result.exitCode !== 0 && await checkTmuxWindowExists(windowId)) {
-				throw new Error(`Cannot close tmux window ${windowId}: ${result.stderr || result.stdout}`);
-			}
+	/** How long the caller keeps its own window, so it can render its final notice. */
+	const SELF_CLOSE_GRACE_MS = 1000;
+
+	/**
+	 * Close windows by ID from inside one of them. Cleanup must already be done:
+	 * each kill runs detached in its own session so the caller's own death cannot
+	 * cancel it, and its own window goes last, after a grace period.
+	 */
+	function closeWorktreeTmuxWindowsDetached(windowIds: string[], ownWindowId?: string): void {
+		for (const windowId of windowIds) {
+			const child = windowId === ownWindowId
+				// Window IDs match /^@\d+$/, so they are safe to interpolate into the script.
+				? spawn("sh", ["-c", `sleep ${SELF_CLOSE_GRACE_MS / 1000}; exec tmux kill-window -t ${windowId}`], { detached: true, stdio: "ignore" })
+				: spawn("tmux", ["kill-window", "-t", windowId], { detached: true, stdio: "ignore" });
+			child.unref();
 		}
+	}
+
+	/** The window this command is running in, when the caller is inside tmux. */
+	async function getCurrentTmuxWindowId(): Promise<string | undefined> {
+		if (!isInsideTmux()) return undefined;
+		const res = await exec("tmux", ["display-message", "-p", "#{window_id}"]);
+		return res.exitCode === 0 && /^@\d+$/.test(res.stdout) ? res.stdout : undefined;
 	}
 
 	interface SpawnTmuxResult {
@@ -959,6 +992,7 @@ const WORKTREE_REGISTRY_FILE = terminal?.registryFile ?? "worktrees.json";
 		gitRoot: string,
 		branch: string,
 		deleteBranch = true,
+		options: { closeTerminal?: boolean } = {},
 	): Promise<{ success: boolean; error?: string }> {
 		const statuses = await getAllWorktreeStatuses(gitRoot);
 		const target = statuses.find((s) => s.branch === branch);
@@ -971,10 +1005,13 @@ const WORKTREE_REGISTRY_FILE = terminal?.registryFile ?? "worktrees.json";
 		}
 
 		// 1. Close its windows even when metadata is missing or the command runs outside tmux.
-		try {
-			await closeWorktreeTmuxWindows(target.path, target.managedRecord);
-		} catch (error) {
-			return { success: false, error: error instanceof Error ? error.message : String(error) };
+		// /worktree close skips this: it removes first and closes its own tab last.
+		if (options.closeTerminal !== false) {
+			try {
+				await closeWorktreeTmuxWindows(target.path, target.managedRecord);
+			} catch (error) {
+				return { success: false, error: error instanceof Error ? error.message : String(error) };
+			}
 		}
 
 		// 2. Remove git worktree
@@ -1409,6 +1446,8 @@ const WORKTREE_REGISTRY_FILE = terminal?.registryFile ?? "worktrees.json";
 			if (branchToRemove) {
 				await handleRemoveCommand(branchToRemove, ctx, gitRoot);
 			}
+		} else if (selected === "close") {
+			await handleCloseCommand("", ctx, gitRoot);
 		} else if (selected === "clean") {
 			await handleCleanCommand(ctx, gitRoot);
 		}
@@ -1430,6 +1469,7 @@ const WORKTREE_REGISTRY_FILE = terminal?.registryFile ?? "worktrees.json";
 			"                                   Outside a git repo, opens the usual session list",
 			"  /worktree clean                  Clean up all managed worktrees and branches",
 			"  /worktree remove [branch]        Remove specific worktree and delete branch",
+			"  /worktree close [branch]         Remove the current worktree from within itself and close its tab",
 			"  /worktree rename <old> <new>     Rename worktree branch",
 			`  /worktree switch [branch]        Switch to worktree's ${terminal?.label ?? "tmux"} window`,
 			"  /worktree rebase [branch]        Rebase local main/master onto the current/selected topic",
@@ -1595,6 +1635,78 @@ const WORKTREE_REGISTRY_FILE = terminal?.registryFile ?? "worktrees.json";
 		ctx.ui.notify(`✓ Successfully removed worktree and branch "${branch}".`, "info");
 	}
 
+	/**
+	 * /worktree close [branch] — remove a worktree from within itself. Defaults
+	 * to the worktree containing the current directory; removes the checkout,
+	 * branch, and registry record first, then closes its tabs — including the
+	 * one running this agent — as detached processes that survive its death.
+	 */
+	async function handleCloseCommand(args: string, ctx: ExtensionCommandContext, gitRoot: string): Promise<void> {
+		const statuses = await getAllWorktreeStatuses(gitRoot);
+		let branch = args.trim();
+
+		if (!branch) {
+			const current = statuses.find((s) => !s.isMain && s.branch && isPathInside(s.path, ctx.cwd));
+			if (!current) {
+				ctx.ui.notify("Not inside a worktree. Run this from a worktree, or use /worktree remove <branch> from the main checkout.", "error");
+				return;
+			}
+			branch = current.branch!;
+		}
+
+		const target = statuses.find((s) => s.branch === branch);
+		if (!target) {
+			ctx.ui.notify(`Worktree for branch "${branch}" not found.`, "error");
+			return;
+		}
+		if (target.isMain) {
+			ctx.ui.notify("Cannot close the main repository worktree.", "error");
+			return;
+		}
+
+		const ok = await ctx.ui.confirm(
+			`Close worktree "${branch}"?`,
+			`This will delete the worktree directory and branch "${branch}", then close its ${terminal?.label ?? "tmux"} window(s) — including this one.`,
+		);
+		if (!ok) {
+			ctx.ui.notify("Close cancelled.", "info");
+			return;
+		}
+
+		// Discover the tabs while the checkout still exists: after removal their
+		// pane paths are gone, and path-based discovery would find nothing.
+		let tmuxWindowIds: string[] = [];
+		let ownTmuxWindowId: string | undefined;
+		if (!terminal) {
+			try {
+				tmuxWindowIds = await findWorktreeTmuxWindowIds(target.path, target.managedRecord);
+				ownTmuxWindowId = await getCurrentTmuxWindowId();
+			} catch (error) {
+				ctx.ui.notify(`Failed to close worktree: ${error instanceof Error ? error.message : String(error)}`, "error");
+				return;
+			}
+		}
+
+		const res = await removeSingleWorktree(gitRoot, branch, true, { closeTerminal: false });
+		if (!res.success) {
+			ctx.ui.notify(`Failed to close worktree: ${res.error}`, "error");
+			return;
+		}
+
+		if (terminal) {
+			try {
+				await terminal.closeIncludingSelf(target.path, target.terminalTarget ?? target.managedRecord?.terminal);
+			} catch (error) {
+				ctx.ui.notify(`Removed worktree and branch "${branch}", but closing its ${terminal.label} tab failed: ${error instanceof Error ? error.message : String(error)}. Close the tab manually.`, "warning");
+				return;
+			}
+		} else {
+			closeWorktreeTmuxWindowsDetached(tmuxWindowIds, ownTmuxWindowId);
+		}
+
+		ctx.ui.notify(`✓ Closed worktree and branch "${branch}".`, "info");
+	}
+
 	async function handleRenameCommand(args: string, ctx: ExtensionCommandContext, gitRoot: string): Promise<void> {
 		const parts = args.trim().split(/\s+/);
 		let oldBranch = parts[0];
@@ -1704,6 +1816,7 @@ const WORKTREE_REGISTRY_FILE = terminal?.registryFile ?? "worktrees.json";
 			{ value: "sessions", label: "sessions", description: "Browse worktree sessions and resume one" },
 			{ value: "clean", label: "clean", description: "Clean up managed worktrees & branches" },
 			{ value: "remove", label: "remove <branch>", description: "Remove worktree & delete branch" },
+			{ value: "close", label: "close [branch]", description: "Remove this worktree from within itself and close its tab" },
 			{ value: "rename", label: "rename <old> <new>", description: "Rename worktree branch" },
 			{ value: "switch", label: "switch <branch>", description: "Switch/attach to worktree" },
 			{ value: "rebase", label: "rebase [branch]", description: "Rebase local main/master onto topic worktree; Pi resolves conflicts" },
@@ -1748,7 +1861,7 @@ const WORKTREE_REGISTRY_FILE = terminal?.registryFile ?? "worktrees.json";
 		const sub = resolveWorktreeSubcommand(parts[0], aliases);
 		const subArg = parts[1] || "";
 
-		if (["remove", "switch", "rename", "rebase", "tip", "pr"].includes(sub) && gitRoot) {
+		if (["remove", "close", "switch", "rename", "rebase", "tip", "pr"].includes(sub) && gitRoot) {
 			const statuses = await getAllWorktreeStatuses(gitRoot);
 			const branchMatches = statuses
 				.filter((s) => (["rebase", "tip", "pr"].includes(sub) ? isRebaseTarget(s) : !s.isMain) && s.branch && s.branch.startsWith(subArg))
@@ -1815,6 +1928,9 @@ const WORKTREE_REGISTRY_FILE = terminal?.registryFile ?? "worktrees.json";
 					return;
 				case "remove":
 					await handleRemoveCommand(route.args, ctx, route.gitRoot);
+					return;
+				case "close":
+					await handleCloseCommand(route.args, ctx, route.gitRoot);
 					return;
 				case "rename":
 					await handleRenameCommand(route.args, ctx, route.gitRoot);

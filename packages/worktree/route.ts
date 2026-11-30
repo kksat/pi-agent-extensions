@@ -18,6 +18,7 @@ export type WorktreeRoute =
 	| { type: "sessions"; gitRoot: string }
 	| { type: "clean"; gitRoot: string }
 	| { type: "remove"; gitRoot: string; args: string }
+	| { type: "close"; gitRoot: string; args: string }
 	| { type: "rename"; gitRoot: string; args: string }
 	| { type: "switch"; gitRoot: string; args: string }
 	| { type: "rebase"; gitRoot: string; args: string }
@@ -56,6 +57,8 @@ export function routeWorktreeCommand(
 			return { type: "clean", gitRoot };
 		case "remove":
 			return { type: "remove", gitRoot, args: rest };
+		case "close":
+			return { type: "close", gitRoot, args: rest };
 		case "rename":
 			return { type: "rename", gitRoot, args: rest };
 		case "switch":

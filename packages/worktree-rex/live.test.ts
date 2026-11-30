@@ -13,7 +13,7 @@ import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@e
 import extension from "./index.ts";
 
 // Explicit opt-in: opens real tabs, but only inside a disposable session, never the user's tabs.
-test("live Rex: create an interactive Pi tab, discover, rename, switch, and remove it", {
+test("live Rex: create an interactive Pi tab, discover, rename, switch, remove, and close it from within", {
 	skip: process.env.REX_LIVE_TEST !== "1", timeout: 60_000,
 }, async () => {
 	const rex = (...args: string[]) => execFileSync("rex", ["--autostart=false", ...args], { encoding: "utf8", timeout: 15_000 });
@@ -61,6 +61,20 @@ test("live Rex: create an interactive Pi tab, discover, rename, switch, and remo
 		assert.equal(inspected.windows.find((window: { window_id: string }) => window.window_id === target.windowId).label, "wt:renamed");
 		assert.notEqual((await invoke("worktree_remove", { branchName: "renamed" })).isError, true);
 		assert.equal(fs.existsSync(created.details.worktreePath), false);
+		assert.equal(JSON.parse(rex("session", "inspect", sessionId, "--json")).windows.length, 1, "the shared session and unrelated keep tab survive");
+
+		// /worktree close removes a worktree from within itself, then closes its tab detached.
+		const closing = await invoke("worktree_create", { branchName: "topic/close-smoke", baseBranch: "main" });
+		assert.notEqual(closing.isError, true, JSON.stringify(closing));
+		const closeTarget = closing.details.terminalTarget;
+		await commands.get("worktree")!.handler("close", { cwd: closing.details.worktreePath,
+			ui: { confirm: async () => true, notify: () => {} } } as unknown as ExtensionCommandContext);
+		assert.equal(fs.existsSync(closing.details.worktreePath), false, "the checkout is removed before its tab closes");
+		const hasWindow = (windowId: string) => (JSON.parse(rex("session", "inspect", sessionId, "--json")).windows ?? [])
+			.some((window: { window_id: string }) => window.window_id === windowId);
+		for (let attempt = 0; attempt < 40 && hasWindow(closeTarget.windowId); attempt++) await setTimeout(250);
+		assert.equal(hasWindow(closeTarget.windowId), false, "the closed worktree's tab must disappear");
+		assert.equal(hasWindow(target.windowId), false, "the earlier removed tab stays closed");
 		assert.equal(JSON.parse(rex("session", "inspect", sessionId, "--json")).windows.length, 1, "the shared session and unrelated keep tab survive");
 	} finally {
 		if (sessionId) rex("kill", sessionId);

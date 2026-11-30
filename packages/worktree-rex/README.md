@@ -111,6 +111,7 @@ The package preserves these commands:
 | `/worktree switch [BRANCH]` | Find or start a Rex tab and select it |
 | `/worktree rename [OLD] [NEW]` | Rename a branch and its Rex tab |
 | `/worktree remove [BRANCH]` | Close its Rex tabs, remove the checkout, and delete its branch |
+| `/worktree close [BRANCH]` | Remove the current (or named) worktree from within itself: cleanup finishes first, then its Rex tabs close detached — including the tab running the command |
 | `/worktree clean` | Remove every Rex-managed checkout and its branch |
 | `/worktree rebase [BRANCH]` | Rebase local main/master onto a topic |
 | `/worktree tip [BRANCH]` | Rebase a topic onto local main/master |
@@ -137,8 +138,10 @@ the Rex registry's session history.
 Tabs are identified by their full session/window IDs or by a local terminal
 process's working directory inside the checkout. Names alone and sibling path
 prefixes don't establish ownership. Cleanup closes matching tabs, not their
-shared Rex session. A tab containing the current agent is protected; remove that
-worktree from another tab. Closing a tab also closes its split panes.
+shared Rex session. A tab containing the current agent is protected from
+`remove` and `clean`; remove that worktree from another tab, or use
+`/worktree close` from inside it, which finishes cleanup before closing that
+tab as a detached process. Closing a tab also closes its split panes.
 
 **Warning:** As in the original package, remove and clean force removal of
 checkouts and deletion of branches. Uncommitted work can be lost. Commands ask

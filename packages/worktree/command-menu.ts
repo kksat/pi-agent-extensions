@@ -29,6 +29,7 @@ const commands: SelectItem[] = [
 	{ value: "pr", label: "📤 Create PR and ensure green CI" },
 	{ value: "rename", label: "✏️  Rename worktree branch" },
 	{ value: "remove", label: "🗑️  Remove a worktree" },
+	{ value: "close", label: "🚪 Close current worktree (remove it and its tab)" },
 	{ value: "clean", label: "🧹 Clean up all managed worktrees" },
 	{ value: "help", label: "❓ Help" },
 ];
