@@ -22,19 +22,31 @@ function server(detach?: RexDetach) {
 	const state = { session: "session:host" as string | undefined, endpoint: "unix:///tmp/rex-test.sock", active: "window:keep", fail: "", stale: "" };
 	const run: RexRun = async (args) => {
 		calls.push(args);
-		if (state.fail && args.join(" ").includes(state.fail)) throw new Error("denied");
 		const option = (name: string) => args[args.indexOf(name) + 1];
 		if (args[0] === "whoami") return JSON.stringify({ endpoint: state.endpoint, session_id: state.session, host_id: "local" });
-		if (args[0] === "ls") return JSON.stringify({ sessions: [...new Set(["session:host", state.stale, ...[...windows.values()].map((w) => w.session)])].filter(Boolean).map((session_id) => ({ session_id })) });
+		if (args[0] === "do") {
+			// The snapshot script lists sessions, attaches to each, and reads every block's
+			// process server-side, in one CLI call. Its sub-steps fail together.
+			if (state.fail && ["ls", "session inspect", "session attach", "block call"].includes(state.fail)) throw new Error("denied");
+			// Like the real server: a session with no windows left contributes no windows.
+			const sessionIds = [...new Set(["session:host", state.stale, ...[...windows.values()].map((w) => w.session)])].filter(Boolean);
+			const list = sessionIds.flatMap((session_id) => [...windows]
+				.filter(([, w]) => w.session === session_id)
+				.map(([window_id, w]) => {
+					const local = (w.host ?? "local") === "local";
+					return { session_id, window_id,
+						paths: local && w.cwd ? [w.cwd] : [],
+						block_ids: [w.block],
+						terminal_block_ids: local ? [w.block] : [] };
+				}));
+			return JSON.stringify({ windows: list });
+		}
+		if (state.fail && args.join(" ").includes(state.fail)) throw new Error("denied");
 		if (args[0] === "session") {
 			// Like the real server: a session with no windows left has no `windows` key at all.
 			const list = [...windows].filter(([, w]) => w.session === args[2]).map(([window_id, w]) => ({ window_id,
 				layers: [{ blocks: [{ block_id: w.block, creator_name: "com.superlogical.terminal", host_id: w.host ?? "local" }] }] }));
 			return JSON.stringify({ session_id: args[2], active_window_id: state.active, ...(list.length ? { windows: list } : {}) });
-		}
-		if (args[0] === "block") {
-			const window = [...windows.values()].find((w) => w.block === option("-b"));
-			return JSON.stringify({ foreground: { cwd: window?.cwd } });
 		}
 		if (args[0] === "new" || args[0] === "window" && args[1] === "new") {
 			const session = args[0] === "new" ? "session:dedicated" : option("-s");
@@ -106,7 +118,7 @@ test("list discovery takes one snapshot for all checkouts", async () => {
 	f.windows.set("window:second", { session: "session:host", cwd: "/tmp/second/src", block: "block:second" });
 	const found = await f.terminal.findMany([{ path: "/tmp/first" }, { path: "/tmp/second" }]);
 	assert.equal(found.size, 2);
-	assert.equal(f.calls.filter((args) => args[0] === "ls").length, 1);
+	assert.equal(f.calls.filter((args) => args[0] === "do").length, 1);
 });
 
 test("discovery ignores directories on remote hosts", async () => {

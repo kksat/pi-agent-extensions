@@ -37,14 +37,62 @@ const runRex: RexRun = (args, signal) => new Promise((resolve, reject) => {
 	});
 });
 
-interface RexBlock { block_id: string; creator_name: string; host_id?: string }
-interface RexWindow {
-	window_id: string;
-	layers: Array<{ blocks: RexBlock[] }>;
-}
-interface RexSession { session_id: string; active_window_id?: string; windows?: RexWindow[] }
+interface RexSession { session_id: string; active_window_id?: string }
 interface RexIdentity { endpoint: string; host_id: string; session_id?: string }
 interface LocatedWindow extends TerminalTarget { paths: string[]; blockIds: string[] }
+
+/**
+ * One server-side snapshot, gathered by a single `rex do` script. Discovery used
+ * to run `rex ls`, one `rex session inspect` per session, and one `rex block call
+ * process` per terminal block as separate CLI processes; with dozens of sessions
+ * and blocks that took seconds on every list, find, rename, or remove. The script
+ * walks the same API server-side and prints one JSON document. Empty Lua tables
+ * serialize as `{}`, so every array in its result must be treated as optional.
+ */
+const SNAPSHOT_SCRIPT = [
+	"local status = rex.call('server.status')",
+	"local peer = rex.call('server.whoami')",
+	"if peer.principal and peer.principal.transport ~= 'unix' then",
+	"\terror('worktree-rex requires a local Rex server (unix:// endpoint).')",
+	"end",
+	"local sessions = rex.call('session.list')",
+	"local windows = {}",
+	"for _, session in ipairs(sessions.sessions or {}) do",
+	"\tlocal attached, view = pcall(rex.call, 'session.attach', { session_id = session.session_id })",
+	"\tif attached and type(view) == 'table' then",
+	"\t\tview = view.view or view",
+	"\t\tfor _, window in ipairs(view.windows or {}) do",
+	"\t\t\tlocal paths, blockIds, terminalBlockIds = {}, {}, {}",
+	"\t\t\tfor _, layer in ipairs(window.layers or {}) do",
+	"\t\t\t\tfor _, block in ipairs(layer.blocks or {}) do",
+	"\t\t\t\t\tblockIds[#blockIds + 1] = block.block_id",
+	"\t\t\t\t\tif block.creator_name == 'com.superlogical.terminal' and block.host_id == status.host_id then",
+	"\t\t\t\t\t\tterminalBlockIds[#terminalBlockIds + 1] = block.block_id",
+	"\t\t\t\t\t\tlocal ok, process = pcall(rex.call, 'block.method',",
+	"\t\t\t\t\t\t\t{ session_id = session.session_id, block_id = block.block_id, method = 'process' })",
+	"\t\t\t\t\t\tif ok and type(process) == 'table' then",
+	"\t\t\t\t\t\t\tlocal cwd = (process.foreground and process.foreground.cwd)",
+	"\t\t\t\t\t\t\t\tor (process.child and process.child.cwd)",
+	"\t\t\t\t\t\t\tif cwd then paths[#paths + 1] = cwd end",
+	"\t\t\t\t\t\telseif not ok then",
+	"\t\t\t\t\t\t\tlocal message = tostring(process)",
+	"\t\t\t\t\t\t\tif not message:find('not found', 1, true)",
+	"\t\t\t\t\t\t\t\tand not message:find('does not exist', 1, true)",
+	"\t\t\t\t\t\t\t\tand not message:find('no such block', 1, true) then",
+	"\t\t\t\t\t\t\t\terror(message)",
+	"\t\t\t\t\t\t\tend",
+	"\t\t\t\t\t\tend",
+	"\t\t\t\t\tend",
+	"\t\t\t\tend",
+	"\t\t\tend",
+	"\t\t\twindows[#windows + 1] = { session_id = session.session_id, window_id = window.window_id,",
+	"\t\t\t\tpaths = paths[1] and paths, block_ids = blockIds[1] and blockIds,",
+	"\t\t\t\tterminal_block_ids = terminalBlockIds[1] and terminalBlockIds }",
+	"\t\tend",
+	"\tend",
+	"end",
+	"return { windows = windows }",
+].join("\n");
 
 function canonical(dir: string): string {
 	try { return realpathSync(dir); } catch { return path.resolve(dir); }
@@ -86,33 +134,18 @@ export class RexTerminal implements WorktreeTerminal {
 	}
 
 	private async windows(): Promise<LocatedWindow[]> {
-		const identity = await this.identity();
-		const { sessions } = await this.json<{ sessions: Array<{ session_id: string }> }>(["ls", "--json"]);
+		const snapshot = await this.json<{ windows?: Array<{
+			session_id?: string; window_id?: string; paths?: string[]; block_ids?: string[]; terminal_block_ids?: string[];
+		}> }>(["do", "-e", SNAPSHOT_SCRIPT]);
 		const windows: LocatedWindow[] = [];
-		for (const { session_id } of sessions) {
-			const session = await this.json<RexSession>(["session", "inspect", session_id, "--json"]);
-			// Rex lists a session whose windows are all closed but omits `windows` from its inspect
-			// result. A stale session like that must not crash discovery — which runs inside argument
-			// completion, so the TypeError took the whole pi process down with it.
-			for (const window of session.windows ?? []) {
-				const blocks = window.layers.flatMap((layer) => layer.blocks)
-					.filter((block) => block.creator_name === "com.superlogical.terminal" && block.host_id === identity.host_id);
-				const paths: string[] = [];
-				for (const block of blocks) {
-					try {
-						const process = await this.json<{ foreground?: { cwd?: string } | null; child?: { cwd?: string } | null }>([
-							"block", "call", "-s", session_id, "-b", block.block_id, "process",
-						]);
-						const cwd = process.foreground?.cwd ?? process.child?.cwd;
-						if (cwd) paths.push(cwd);
-					} catch (error) {
-						// Ignore a block that exited during discovery, not access or connection failures.
-						if (!/not found|does not exist|no such block/i.test(String(error))) throw error;
-					}
-				}
-				windows.push({ sessionId: session_id, windowId: window.window_id, blockId: blocks[0]?.block_id,
-					paths, blockIds: window.layers.flatMap((layer) => layer.blocks.map((block) => block.block_id)) });
-			}
+		for (const window of snapshot.windows ?? []) {
+			// A session or block may vanish between the script's list and its attach;
+			// skipping what is left of it beats failing the whole discovery.
+			if (!window.session_id || !window.window_id) continue;
+			const blockIds = Array.isArray(window.block_ids) ? window.block_ids : [];
+			const terminalBlockIds = Array.isArray(window.terminal_block_ids) ? window.terminal_block_ids : [];
+			windows.push({ sessionId: window.session_id, windowId: window.window_id, blockId: terminalBlockIds[0],
+				paths: Array.isArray(window.paths) ? window.paths : [], blockIds });
 		}
 		return windows;
 	}

@@ -11,8 +11,8 @@ You need the following:
 
 - Git, Pi, and the `rex` CLI on your machine.
 - A running local Rex server. `rex whoami --json` must report a `unix://` endpoint.
-- A Rex version that supports `window new`, `session inspect`, and the terminal
-  block's `process` method. Check your installation with `rex COMMAND --help`,
+- A Rex version that supports `window new`, `rex do` Lua scripts, and the
+  terminal block's `process` method. Check your installation with `rex COMMAND --help`,
   replacing `COMMAND` with the command you want to inspect.
 - `pi` available in the login-shell environment Rex uses for its terminals.
 - The full `pi-agent-extensions` checkout. This package imports shared workflow
