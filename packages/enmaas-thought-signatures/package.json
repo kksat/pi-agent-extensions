@@ -1,0 +1,30 @@
+{
+	"name": "pi-extension-enmaas-thought-signatures",
+	"version": "0.1.0",
+	"description": "pi extension: replay Google thought signatures for Gemini models on EnMaaS's OpenAI-compatible gateway",
+	"type": "module",
+	"keywords": [
+		"pi-package",
+		"pi-extension",
+		"enmaas",
+		"gemini",
+		"thought-signatures"
+	],
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/kksat/pi-agent-extensions.git",
+		"directory": "packages/enmaas-thought-signatures"
+	},
+	"engines": {
+		"node": ">=22.19.0"
+	},
+	"peerDependencies": {
+		"@earendil-works/pi-coding-agent": "*"
+	},
+	"pi": {
+		"extensions": [
+			"./index.ts"
+		]
+	},
+	"license": "GPL-3.0-only"
+}

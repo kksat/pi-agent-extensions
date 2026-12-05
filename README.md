@@ -16,6 +16,7 @@ A collection of custom [pi](https://pi.dev) packages, each installable separatel
 | [`packages/review-nvim`](./packages/review-nvim) | Send review comments from nvim to pi's input box — a Neovim companion to the terminal package |
 | [`packages/tokens-per-minute`](./packages/tokens-per-minute) | Show tokens per minute in the bottom status bar |
 | [`packages/conversation-editor`](./packages/conversation-editor) | Open the whole conversation in an external editor (ctrl+alt+g) |
+| [`packages/enmaas-thought-signatures`](./packages/enmaas-thought-signatures) | Replay Google thought signatures for Gemini models on EnMaaS's OpenAI-compatible gateway |
 
 ## Install
 
@@ -32,6 +33,7 @@ pi install ~/dev/pi-agent-extensions/packages/cmux-notify
 pi install ~/dev/pi-agent-extensions/packages/tmux-attention
 pi install ~/dev/pi-agent-extensions/packages/tokens-per-minute
 pi install ~/dev/pi-agent-extensions/packages/conversation-editor
+pi install ~/dev/pi-agent-extensions/packages/enmaas-thought-signatures
 ```
 
 To use Rex instead of tmux, install `packages/worktree-rex` in place of
