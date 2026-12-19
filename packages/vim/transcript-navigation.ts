@@ -2,7 +2,7 @@
 SPDX-FileCopyrightText: 2026 Kirill Satarin (@kksat)
 */
 
-import { AssistantMessageComponent, UserMessageComponent } from "@earendil-works/pi-coding-agent";
+import { AssistantMessageComponent, CustomMessageComponent, UserMessageComponent } from "@earendil-works/pi-coding-agent";
 import { Container, type Component, type ScrollView, type TUI } from "@earendil-works/pi-tui";
 
 type MessageRole = "user" | "assistant";
@@ -36,6 +36,20 @@ function findScrollBox(box: LayoutBox, scrollView: ScrollView): LayoutBox | unde
 	return undefined;
 }
 
+// Delta (@zed-industries/delta-pi) mirrors remote participants' prompts and
+// replies as custom-message rows whose details.display.style carries the role:
+// "user" for questions and "completion" for answers. Those rows deliberately
+// lack Pi's OSC 133 prompt markers (their padding would move the markers past
+// column zero), so match the style contract instead of the marker.
+function mirroredMessageRole(component: Component): MessageRole | undefined {
+	if (!(component instanceof CustomMessageComponent)) return undefined;
+	const message = (component as unknown as {
+		message?: { details?: { display?: { style?: unknown } } };
+	}).message;
+	const style = message?.details?.display?.style;
+	return style === "user" ? "user" : style === "completion" ? "assistant" : undefined;
+}
+
 function getMessageStarts(document: Component, width: number): MessageStart[] {
 	const starts: MessageStart[] = [];
 	const visit = (component: Component, row: number): number => {
@@ -49,7 +63,10 @@ function getMessageStarts(document: Component, width: number): MessageStart[] {
 		}
 		const lines = component.render(width);
 		if (lines.length === 0) return 0;
-		if (component instanceof UserMessageComponent) {
+		const mirrored = mirroredMessageRole(component);
+		if (mirrored) {
+			starts.push({ component, role: mirrored, row });
+		} else if (component instanceof UserMessageComponent) {
 			starts.push({ component, role: "user", row });
 		} else if (component instanceof AssistantMessageComponent) {
 			// Like Pi's native prompt jumps, skip tool-use narration and tool-only

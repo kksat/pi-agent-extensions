@@ -10,6 +10,7 @@ import {
 	Container, Input, KeybindingsManager, ScrollView, Spacer, Text, TuiAltScreen, VStack,
 	type Component, type Terminal,
 } from "@earendil-works/pi-tui";
+import { CustomMessageComponent } from "@earendil-works/pi-coding-agent";
 import { VimEditor, type VimMode } from "./index.ts";
 
 initTheme("dark", false);
@@ -525,6 +526,49 @@ test("manual scrolling, wrapping, resize, and replaced transcript rows use fresh
 	f.at(0);
 	f.send("]", "q");
 	assert.equal(f.scrollView.scrollTop, f.rowOf(replacement));
+});
+
+test("question and answer jumps treat Delta remote rows as targets", (t) => {
+	const f = fixture(t);
+	const deltaRow = (style: string, text: string): CustomMessageComponent =>
+		new CustomMessageComponent({
+			role: "custom",
+			customType: "delta-remote-message",
+			content: text,
+			display: true,
+			details: { display: { author: "kksat", person: "kksat", action: "wrote", quote: null, text, style } },
+		});
+	const deltaQuestion = deltaRow("user", "teammate question");
+	const deltaThinking = deltaRow("thinking", "teammate thinking");
+	const deltaAnswer = deltaRow("completion", "teammate answer");
+	const deltaNotice = new CustomMessageComponent({
+		role: "custom",
+		customType: "delta-remote-message",
+		content: "delta landing result",
+		display: true,
+		details: { key: "k" },
+	});
+	f.chat.addChild(deltaQuestion);
+	f.chat.addChild(deltaThinking);
+	f.chat.addChild(deltaAnswer);
+	f.chat.addChild(deltaNotice);
+	f.tui.renderNow();
+	f.at(0);
+	f.send("5", "]", "q");
+	assert.equal(f.jumpedRows.at(-1), f.rowOf(deltaQuestion), "]q lands on the Delta question after the four genuine ones");
+	f.send("]", "a");
+	assert.equal(f.jumpedRows.at(-1), f.rowOf(deltaAnswer), "]a lands on the Delta answer, skipping remote thinking and unstyled notices");
+	const before = f.jumpedRows.length;
+	f.send("]", "q");
+	assert.equal(f.jumpedRows.length, before, "no further question after the Delta question");
+	f.send("9", "[", "a");
+	assert.equal(f.jumpedRows.at(-1), f.rowOf(f.answers[0]!), "[a counts genuine answers and the Delta answer together");
+	// Hidden rows (Calm) render zero rows and are skipped like genuine hidden rows.
+	deltaAnswer.render = () => [];
+	f.tui.renderNow();
+	f.at(f.rowOf(deltaQuestion));
+	f.send("]", "a");
+	assert.equal(f.jumpedRows.length, 0, "hidden Delta answers are not jump targets");
 });
 
 test("hidden rows are skipped and newly appended answers become jump targets", (t) => {

@@ -103,6 +103,10 @@ In Pi's fullscreen view, press these key sequences in **Normal mode** to scroll 
 Question and answer jumps start from the top of the transcript viewport and skip
 tool calls and results. A count repeats the jump: `2[q` moves back two questions.
 These jumps stop at the first or last matching message without wrapping.
+Delta (delta.dev) rows count as questions and answers: `[q`/`]q` also stop at
+remote participants' prompts and `[a`/`]a` at their replies, while remote
+thinking and notices are skipped like tool output. Hidden rows (Calm mode) are
+never jump targets.
 All conversation navigation leaves your draft and editor cursor unchanged.
 Counts also apply to scrolling: `3j` scrolls three lines and `2d` scrolls two
 half-pages. Half-page steps adapt to the transcript viewport height. Scrolling
