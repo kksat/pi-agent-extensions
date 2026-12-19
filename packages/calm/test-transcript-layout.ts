@@ -28,9 +28,9 @@ Object.assign(mode, {
   getUserMessageText: (message: { content: string }) => message.content,
   session: { extensionRunner: {
     getMessageRenderer: () => undefined,
-    getEntryRenderer: () => () => new Text("custom entry details", 0, 0),
+    getEntryRenderer: () => (entry: { customType: string }) => new Text(`custom entry ${entry.customType}`, 0, 0),
   } },
-  settingsManager: { getShowCacheMissNotices: () => true },
+  settingsManager: { getShowCacheMissNotices: () => true, getNotices: () => ({ cacheWarming: true, compactionCosts: true, reasoningDrops: true }) },
 });
 
 try {
@@ -49,7 +49,7 @@ try {
   mode.addCompactionCostNotice({ source: "auto", usage: { input: 1000, output: 100, cacheRead: 0, cacheWrite: 0, cost: { total: 0.1 } } });
   const stock = mode.chatContainer.render(80);
   assert(stock.some((line: string) => line.includes("subagent operational detail")));
-  assert(stock.some((line: string) => line.includes("custom entry details")));
+  assert(stock.some((line: string) => line.includes("custom entry extension-entry")));
   const originalChildren = [...mode.chatContainer.children];
   setCalmPresentation(true);
   assert.deepEqual(mode.chatContainer.render(80), [], "routine rows and external leading spacers all disappear");
@@ -116,16 +116,16 @@ try {
   // or removing the existing genuine conversation.
   mode.streamingComponent = userRows[0];
   mode.addCustomEntryToChat({ type: "custom", customType: "inserted-entry", data: {} });
-  assert(!mode.chatContainer.render(80).join("\n").includes("custom entry details"));
+  assert(!mode.chatContainer.render(80).join("\n").includes("custom entry inserted-entry"));
   assert(mode.chatContainer.render(80).join("\n").includes("My genuine prompt"));
   const addMessage = mode.addMessageToChat;
   const patch = (globalThis as unknown as Record<symbol, { hidesNoise: () => boolean }>)[
     Symbol.for("firstmate:calm-transcript-layout:v1")
   ];
   patch.hidesNoise = () => false;
-  assert(mode.chatContainer.render(80).join("\n").includes("custom entry details"));
+  assert(mode.chatContainer.render(80).join("\n").includes("custom entry inserted-entry"));
   installCalmTranscriptLayout();
-  assert(!mode.chatContainer.render(80).join("\n").includes("custom entry details"), "reload refreshes existing rows' callbacks");
+  assert(!mode.chatContainer.render(80).join("\n").includes("custom entry inserted-entry"), "reload refreshes existing rows' callbacks");
   assert.equal(mode.addMessageToChat, addMessage, "reload does not stack presentation wrappers");
   console.log("Calm transcript-noise checks passed against Pi's real InteractiveMode components.");
 } finally {
