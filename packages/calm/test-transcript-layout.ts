@@ -62,6 +62,28 @@ try {
   setCalmPresentation(false);
   assert.deepEqual(mode.chatContainer.render(80), stock, "off restores existing rows");
 
+  // Delta rows are conversation content: teammate messages, sync notices, and
+  // thread bookkeeping stay visible while every other custom row is hidden.
+  mode.chatContainer.clear();
+  mode.addMessageToChat({ role: "custom", customType: "delta-remote-message", content: "[Delta] teammate text", display: true });
+  mode.addMessageToChat({ role: "custom", customType: "side-agent-status", content: "subagent operational detail", display: true });
+  mode.addCustomEntryToChat({ type: "custom", customType: "delta-turn", data: {} });
+  mode.addCustomEntryToChat({ type: "custom", customType: "extension-entry", data: {} });
+  const deltaStock = mode.chatContainer.render(80).join("\n");
+  assert(deltaStock.includes("[Delta] teammate text"));
+  assert(deltaStock.includes("subagent operational detail"));
+  assert(deltaStock.includes("custom entry delta-turn"));
+  assert(deltaStock.includes("custom entry extension-entry"));
+  setCalmPresentation(true);
+  const deltaCalm = mode.chatContainer.render(80).join("\n");
+  assert(deltaCalm.includes("[Delta] teammate text"), "Delta teammate message stays visible in Calm");
+  assert(deltaCalm.includes("custom entry delta-turn"), "Delta custom entry stays visible in Calm");
+  assert(!deltaCalm.includes("subagent operational detail"), "other custom messages stay hidden");
+  assert(!deltaCalm.includes("custom entry extension-entry"), "other custom entries stay hidden");
+  setCalmPresentation(false);
+  assert.deepEqual(mode.chatContainer.render(80).join("\n"), deltaStock, "off restores Delta and hidden rows alike");
+  mode.chatContainer.clear();
+
   mode.chatContainer.clear();
   mode.addMessageToChat({ role: "user", content: "My genuine prompt" }, { populateHistory: true });
   mode.addMessageToChat({ role: "user", content: '<skill name="test" location="/tmp/test">\nOperational skill body\n</skill>\n\nMy skill arguments' }, { populateHistory: true });
@@ -86,6 +108,8 @@ try {
     ["subagent-progress", new Text("subagent progress", 0, 0)],
     [CALM_WORKING_SHIP_WIDGET_KEY, new Text("working animation", 0, 0)],
     [CALM_ANIMATION_GALLERY_WIDGET_KEY, new Text("requested preview", 0, 0)],
+    ["delta", new Text("delta status bar", 0, 0)],
+    ["delta-setup", new Text("delta setup progress", 0, 0)],
   ]);
   const widgetContainer = new Container();
   mode.renderWidgetContainer(widgetContainer, widgets, true, true);
@@ -93,6 +117,8 @@ try {
   assert(!widgetLines.includes("subagent progress"));
   assert(widgetLines.includes("working animation"));
   assert(widgetLines.includes("requested preview"), "explicit Calm preview stays visible");
+  assert(widgetLines.includes("delta status bar"), "Delta status bar stays visible");
+  assert(widgetLines.includes("delta setup progress"), "Delta setup progress stays visible");
   const hiddenWidgets = new Map([["other-progress", new Text("noise", 0, 0)]]);
   const hiddenContainer = new Container();
   mode.renderWidgetContainer(hiddenContainer, hiddenWidgets, true, true);

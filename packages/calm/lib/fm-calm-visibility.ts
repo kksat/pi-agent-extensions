@@ -42,6 +42,34 @@ const CALM_VISIBLE_CLASSES = new Set<CalmTranscriptClass>([
 export const FIRSTMATE_SYNTHETIC_PRESENTATION_TYPE = "firstmate-synthetic-input-presentation";
 export const FIRSTMATE_CALM_PRESENTATION_EVENT = "firstmate:calm-presentation";
 
+// Delta (delta.dev, @zed-industries/delta-pi) rows are genuine conversation
+// content rather than operational noise. Joined sessions receive teammate
+// messages, landing results, and recovery notices as delta-prefixed custom
+// messages ("delta-remote-message", "delta-connected", "delta-sync") and sync
+// bookkeeping as delta-prefixed custom entries, and the extension's thread
+// status bar and setup progress are delta-keyed widgets ("delta",
+// "delta-update", "delta-join", "delta-setup"). Calm never hides them, so
+// Delta text stays readable while Calm is on. The prefix match also covers
+// future Delta types without a list that can drift.
+const CALM_VISIBLE_CUSTOM_TYPE_PREFIXES = ["delta-"];
+const CALM_VISIBLE_WIDGET_KEY_PREFIXES = ["delta"];
+
+/** Whether a custom message/entry type is exempt from Calm's hiding. */
+export function calmCustomTypeIsVisible(customType: unknown): boolean {
+  return (
+    typeof customType === "string" &&
+    CALM_VISIBLE_CUSTOM_TYPE_PREFIXES.some((prefix) => customType.startsWith(prefix))
+  );
+}
+
+/** Whether an extension widget key is exempt from Calm's hiding. */
+export function calmWidgetKeyIsVisible(key: unknown): boolean {
+  return (
+    typeof key === "string" &&
+    CALM_VISIBLE_WIDGET_KEY_PREFIXES.some((prefix) => key.startsWith(prefix))
+  );
+}
+
 export type CalmPresentationState = {
   active: boolean;
   stockExportRendering: boolean;

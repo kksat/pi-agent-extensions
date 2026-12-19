@@ -4,14 +4,15 @@ SPDX-FileCopyrightText: 2026 Kirill Satarin (@kksat)
 
 // Hide non-conversation presentation without changing transcript entries, widget
 // ownership/disposal, footer data, or delivery to the model. Leave command
-// confirmations, warnings/errors, and interactive selectors/overlays alone.
+// confirmations, warnings/errors, interactive selectors/overlays, and Delta
+// (delta.dev) rows — custom types, custom entries, and widgets — alone.
 // Verified against Pi 1.1.0's InteractiveMode presentation methods. Each row's
 // render callback reads the current policy, so toggles and export work retroactively.
 import * as PiCodingAgent from "@earendil-works/pi-coding-agent";
 import { Spacer, type Component } from "@earendil-works/pi-tui";
 import { CALM_ANIMATION_GALLERY_WIDGET_KEY } from "./fm-calm-animation-gallery.ts";
 import { CALM_WORKING_SHIP_WIDGET_KEY } from "./fm-calm-working-ship.ts";
-import { calmPresentationHides } from "./fm-calm-visibility.ts";
+import { calmCustomTypeIsVisible, calmPresentationHides, calmWidgetKeyIsVisible } from "./fm-calm-visibility.ts";
 
 type PresentationMode = {
   chatContainer: { children: Component[] };
@@ -57,10 +58,17 @@ export function installCalmTranscriptLayout(): void {
   const patch: CalmTranscriptLayoutPatch = { hidesNoise };
   // Inherited render methods must be shadowed on each specific class, never on
   // Container itself (that would hide dialogs, the editor, and genuine replies).
+  // Delta rows are exempt: their components carry the delta-prefixed customType
+  // of their message, so a delta row renders its stock content even while the
+  // rest of the noise is hidden. Non-custom rows have no customType and stay
+  // subject to the policy.
   for (const component of rowClasses) {
     const originalRender = component.prototype.render;
     component.prototype.render = function (width: number): string[] {
-      return patch.hidesNoise() ? [] : originalRender.call(this, width);
+      if (!patch.hidesNoise()) return originalRender.call(this, width);
+      const message = (this as { message?: { customType?: unknown } }).message;
+      if (calmCustomTypeIsVisible(message?.customType)) return originalRender.call(this, width);
+      return [];
     };
   }
 
@@ -78,7 +86,13 @@ export function installCalmTranscriptLayout(): void {
     const start = this.chatContainer.children.length;
     originalAddMessage.call(this, message, ...args);
     const added = this.chatContainer.children.slice(start);
-    if (["custom", "bashExecution", "compactionSummary", "branchSummary"].includes(message.role)) {
+    // Delta's custom messages are conversation content; everything else in this
+    // list stays hidden. calmCustomTypeIsVisible is false for roles without a
+    // customType, so the role list needs no special-casing per role.
+    if (
+      ["custom", "bashExecution", "compactionSummary", "branchSummary"].includes(message.role) &&
+      !calmCustomTypeIsVisible((message as { customType?: unknown }).customType)
+    ) {
       for (const component of added) hideRow(component);
     } else if (message.role === "user") {
       // Skill bodies are operational; preserve the separate genuine user prompt
@@ -90,10 +104,12 @@ export function installCalmTranscriptLayout(): void {
     }
   };
   const originalAddEntry = prototype.addCustomEntryToChat;
-  prototype.addCustomEntryToChat = function (...args) {
+  prototype.addCustomEntryToChat = function (entry, ...args) {
     // Custom entries can be inserted before the streaming assistant, not appended.
     const before = new Set(this.chatContainer.children);
-    originalAddEntry.call(this, ...args);
+    originalAddEntry.call(this, entry, ...args);
+    // Delta's custom entries stay visible; others are operational noise.
+    if (calmCustomTypeIsVisible((entry as { customType?: unknown })?.customType)) return;
     for (const component of this.chatContainer.children) {
       if (!before.has(component)) hideRow(component);
     }
@@ -111,11 +127,14 @@ export function installCalmTranscriptLayout(): void {
   prototype.renderWidgetContainer = function (container, widgets: Map<string, Component>, ...args) {
     originalRenderWidgets.call(this, container, widgets, ...args);
     for (const [key, component] of widgets) {
-      if (!VISIBLE_WIDGETS.has(key)) hideRow(component);
+      // Delta's status bar and setup progress stay visible alongside Calm's own.
+      if (!VISIBLE_WIDGETS.has(key) && !calmWidgetKeyIsVisible(key)) hideRow(component);
     }
     for (const component of container.children as Component[]) {
       if (component instanceof Spacer) {
-        hideRow(component, () => ![...widgets.keys()].some((key) => VISIBLE_WIDGETS.has(key)));
+        hideRow(component, () =>
+          ![...widgets.keys()].some((key) => VISIBLE_WIDGETS.has(key) || calmWidgetKeyIsVisible(key)),
+        );
       }
     }
   };
