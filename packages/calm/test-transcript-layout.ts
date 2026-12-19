@@ -62,24 +62,37 @@ try {
   setCalmPresentation(false);
   assert.deepEqual(mode.chatContainer.render(80), stock, "off restores existing rows");
 
-  // Delta rows are conversation content: teammate messages, sync notices, and
-  // thread bookkeeping stay visible while every other custom row is hidden.
+  // Delta rows are conversation content: teammate replies, prompts, sync
+  // notices, and thread bookkeeping stay visible while every other custom row
+  // is hidden. Remote thinking follows the local rule: hidden in Calm.
   mode.chatContainer.clear();
-  mode.addMessageToChat({ role: "custom", customType: "delta-remote-message", content: "[Delta] teammate text", display: true });
+  mode.addMessageToChat({ role: "custom", customType: "delta-remote-message", content: "[Delta] teammate text", display: true, details: { display: { style: "completion" } } });
+  mode.addMessageToChat({ role: "custom", customType: "delta-remote-message", content: "[Delta] remote prompt", display: true, details: { display: { style: "user" } } });
+  mode.addMessageToChat({ role: "custom", customType: "delta-remote-message", content: "[Delta] remote thinking", display: true, details: { display: { style: "thinking" } } });
+  mode.addMessageToChat({ role: "custom", customType: "delta-remote-message", content: "[Delta] landing result", display: true, details: { key: "k" } });
   mode.addMessageToChat({ role: "custom", customType: "side-agent-status", content: "subagent operational detail", display: true });
   mode.addCustomEntryToChat({ type: "custom", customType: "delta-turn", data: {} });
   mode.addCustomEntryToChat({ type: "custom", customType: "extension-entry", data: {} });
   const deltaStock = mode.chatContainer.render(80).join("\n");
   assert(deltaStock.includes("[Delta] teammate text"));
+  assert(deltaStock.includes("[Delta] remote prompt"));
+  assert(deltaStock.includes("[Delta] remote thinking"));
+  assert(deltaStock.includes("[Delta] landing result"));
   assert(deltaStock.includes("subagent operational detail"));
   assert(deltaStock.includes("custom entry delta-turn"));
   assert(deltaStock.includes("custom entry extension-entry"));
   setCalmPresentation(true);
   const deltaCalm = mode.chatContainer.render(80).join("\n");
-  assert(deltaCalm.includes("[Delta] teammate text"), "Delta teammate message stays visible in Calm");
+  assert(deltaCalm.includes("[Delta] teammate text"), "Delta teammate reply stays visible in Calm");
+  assert(deltaCalm.includes("[Delta] remote prompt"), "Delta remote prompt stays visible in Calm");
+  assert(deltaCalm.includes("[Delta] landing result"), "Delta notices without a style stay visible in Calm");
   assert(deltaCalm.includes("custom entry delta-turn"), "Delta custom entry stays visible in Calm");
+  assert(!deltaCalm.includes("[Delta] remote thinking"), "remote thinking stays hidden in Calm, like local thinking");
   assert(!deltaCalm.includes("subagent operational detail"), "other custom messages stay hidden");
   assert(!deltaCalm.includes("custom entry extension-entry"), "other custom entries stay hidden");
+  setCalmStockExportRendering(true);
+  assert(mode.chatContainer.render(80).join("\n").includes("[Delta] remote thinking"), "export gets stock Delta rows including thinking");
+  setCalmStockExportRendering(false);
   setCalmPresentation(false);
   assert.deepEqual(mode.chatContainer.render(80).join("\n"), deltaStock, "off restores Delta and hidden rows alike");
   mode.chatContainer.clear();

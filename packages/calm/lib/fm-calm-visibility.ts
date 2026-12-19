@@ -51,6 +51,11 @@ export const FIRSTMATE_CALM_PRESENTATION_EVENT = "firstmate:calm-presentation";
 // "delta-update", "delta-join", "delta-setup"). Calm never hides them, so
 // Delta text stays readable while Calm is on. The prefix match also covers
 // future Delta types without a list that can drift.
+//
+// One exception mirrors the local rule: Delta also echoes remote participants'
+// thinking as thinking-styled remote messages, and Calm hides thinking locally
+// while keeping genuine replies. So thinking-styled Delta rows stay hidden in
+// Calm — only replies, prompts, and notices show.
 const CALM_VISIBLE_CUSTOM_TYPE_PREFIXES = ["delta-"];
 const CALM_VISIBLE_WIDGET_KEY_PREFIXES = ["delta"];
 
@@ -60,6 +65,20 @@ export function calmCustomTypeIsVisible(customType: unknown): boolean {
     typeof customType === "string" &&
     CALM_VISIBLE_CUSTOM_TYPE_PREFIXES.some((prefix) => customType.startsWith(prefix))
   );
+}
+
+/**
+ * Whether a custom message or custom entry is exempt from Calm's hiding.
+ * Delta rows are exempt unless they carry a thinking-styled display, which
+ * Calm hides exactly like locally-produced thinking. Entries without a
+ * details.display (Delta sync bookkeeping) are always exempt when delta-typed.
+ */
+export function calmCustomMessageIsVisible(
+  item: { customType?: unknown; details?: unknown } | undefined | null,
+): boolean {
+  if (!item || !calmCustomTypeIsVisible(item.customType)) return false;
+  const display = (item.details as { display?: { style?: unknown } } | undefined)?.display;
+  return display?.style !== "thinking";
 }
 
 /** Whether an extension widget key is exempt from Calm's hiding. */

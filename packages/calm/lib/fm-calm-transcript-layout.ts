@@ -12,7 +12,7 @@ import * as PiCodingAgent from "@earendil-works/pi-coding-agent";
 import { Spacer, type Component } from "@earendil-works/pi-tui";
 import { CALM_ANIMATION_GALLERY_WIDGET_KEY } from "./fm-calm-animation-gallery.ts";
 import { CALM_WORKING_SHIP_WIDGET_KEY } from "./fm-calm-working-ship.ts";
-import { calmCustomTypeIsVisible, calmPresentationHides, calmWidgetKeyIsVisible } from "./fm-calm-visibility.ts";
+import { calmCustomMessageIsVisible, calmPresentationHides, calmWidgetKeyIsVisible } from "./fm-calm-visibility.ts";
 
 type PresentationMode = {
   chatContainer: { children: Component[] };
@@ -58,16 +58,17 @@ export function installCalmTranscriptLayout(): void {
   const patch: CalmTranscriptLayoutPatch = { hidesNoise };
   // Inherited render methods must be shadowed on each specific class, never on
   // Container itself (that would hide dialogs, the editor, and genuine replies).
-  // Delta rows are exempt: their components carry the delta-prefixed customType
-  // of their message, so a delta row renders its stock content even while the
-  // rest of the noise is hidden. Non-custom rows have no customType and stay
-  // subject to the policy.
+  // Delta rows are exempt: their components carry the delta-typed message, so a
+  // delta row renders its stock content even while the rest of the noise is
+  // hidden — unless it is thinking-styled, which Calm hides like local
+  // thinking. Non-custom rows have no delta message and stay subject to the
+  // policy.
   for (const component of rowClasses) {
     const originalRender = component.prototype.render;
     component.prototype.render = function (width: number): string[] {
       if (!patch.hidesNoise()) return originalRender.call(this, width);
-      const message = (this as { message?: { customType?: unknown } }).message;
-      if (calmCustomTypeIsVisible(message?.customType)) return originalRender.call(this, width);
+      const message = (this as { message?: { customType?: unknown; details?: unknown } }).message;
+      if (calmCustomMessageIsVisible(message)) return originalRender.call(this, width);
       return [];
     };
   }
@@ -86,12 +87,13 @@ export function installCalmTranscriptLayout(): void {
     const start = this.chatContainer.children.length;
     originalAddMessage.call(this, message, ...args);
     const added = this.chatContainer.children.slice(start);
-    // Delta's custom messages are conversation content; everything else in this
-    // list stays hidden. calmCustomTypeIsVisible is false for roles without a
+    // Delta's custom messages are conversation content — except thinking-styled
+    // remote rows, which follow the local thinking rule; everything else in this
+    // list stays hidden. calmCustomMessageIsVisible is false for roles without a
     // customType, so the role list needs no special-casing per role.
     if (
       ["custom", "bashExecution", "compactionSummary", "branchSummary"].includes(message.role) &&
-      !calmCustomTypeIsVisible((message as { customType?: unknown }).customType)
+      !calmCustomMessageIsVisible(message)
     ) {
       for (const component of added) hideRow(component);
     } else if (message.role === "user") {
@@ -109,7 +111,7 @@ export function installCalmTranscriptLayout(): void {
     const before = new Set(this.chatContainer.children);
     originalAddEntry.call(this, entry, ...args);
     // Delta's custom entries stay visible; others are operational noise.
-    if (calmCustomTypeIsVisible((entry as { customType?: unknown })?.customType)) return;
+    if (calmCustomMessageIsVisible(entry)) return;
     for (const component of this.chatContainer.children) {
       if (!before.has(component)) hideRow(component);
     }
