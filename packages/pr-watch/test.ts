@@ -1,0 +1,417 @@
+/* SPDX-License-Identifier: GPL-3.0-only
+SPDX-FileCopyrightText: 2026 Kirill Satarin (@kksat)
+*/
+
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { test, type TestContext } from "node:test";
+import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import {
+	DEFAULT_MODEL,
+	loadPrWatchConfig,
+	parsePrWatchConfig,
+	worktreePathFor,
+} from "./config.ts";
+import { isValidRepoSpec, parseGitHubRepoUrl, planAdd, resolveMainCheckout, resolveRemote, sanitizeName } from "./add.ts";
+import extension from "./index.ts";
+import { acquireLock, loadState, saveState, stateKey, emptyState } from "./state.ts";
+import { buildReviewPrompt, shellQuote, type PrInfo } from "./prompt.ts";
+import { renderServiceUnit, renderTimerUnit, timerUnitName, type UnitResult } from "./units.ts";
+import { pollRepo, type PollRuntime } from "./poll.ts";
+
+function tempDir(t: TestContext): string {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-pr-watch-"));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	return dir;
+}
+
+test("parsePrWatchConfig applies defaults and requires repos", () => {
+	assert.deepEqual(parsePrWatchConfig({}).repos, []);
+	assert.throws(() => parsePrWatchConfig({ repos: "nope" }), /"repos" must be an array/);
+	const cfg = parsePrWatchConfig({
+		repos: [{ repo: "o/r", path: "/abs/repo" }],
+	});
+	assert.equal(cfg.repos.length, 1);
+	assert.equal(cfg.repos[0].name, "r");
+	assert.equal(cfg.repos[0].model, DEFAULT_MODEL);
+	assert.equal(cfg.repos[0].mode, "rex");
+	assert.equal(cfg.repos[0].interval, "10min");
+	assert.equal(cfg.repos[0].post, false);
+	assert.equal(cfg.repos[0].enabled, true);
+	assert.equal(cfg.repos[0].ignoreBots, true);
+	assert.equal(cfg.repos[0].ignoreWip, true);
+	assert.deepEqual(cfg.repos[0].ignoreLabels, []);
+	assert.equal(cfg.repos[0].onlyAuthors, undefined);
+	assert.equal(cfg.repos[0].rexSession, undefined);
+	assert.ok(path.isAbsolute(cfg.stateDir));
+	const withSession = parsePrWatchConfig({
+		defaults: { rexSession: "session:default-1", ignoreLabels: ["Skip-Review"] },
+		repos: [
+			{ repo: "o/r", path: "/abs" },
+			{ repo: "o/s", path: "/abs2", rexSession: "session:override-2", ignoreLabels: ["no-ai"], ignoreBots: false },
+		],
+	});
+	assert.equal(withSession.repos[0].rexSession, "session:default-1");
+	assert.equal(withSession.repos[1].rexSession, "session:override-2");
+	// ignore labels are lowercased for case-insensitive matching
+	assert.deepEqual(withSession.repos[0].ignoreLabels, ["skip-review"]);
+	assert.deepEqual(withSession.repos[1].ignoreLabels, ["no-ai"]);
+	assert.equal(withSession.repos[0].ignoreBots, true);
+	assert.equal(withSession.repos[1].ignoreBots, false);
+	const allow = parsePrWatchConfig({
+		defaults: { onlyAuthors: ["Alice", "BOB"] },
+		repos: [{ repo: "o/r", path: "/abs" }],
+	});
+	assert.deepEqual(allow.repos[0].onlyAuthors, ["alice", "bob"]);
+	assert.throws(() => parsePrWatchConfig({ repos: [{ repo: "o/r", path: "/abs", onlyAuthors: [123] }] }), /onlyAuthors/);
+	assert.throws(() => parsePrWatchConfig({ repos: [{ repo: "o/r", path: "/abs", ignoreLabels: ["", 3] }] }), /ignoreLabels/);
+	assert.throws(() => parsePrWatchConfig({ defaults: { ignoreLabels: "nope" }, repos: [{ repo: "o/r", path: "/abs" }] }), /ignoreLabels/);
+});
+
+test("parsePrWatchConfig validates strictly", () => {
+	const base = { repos: [{ repo: "o/r", path: "/abs/repo" }] };
+	assert.throws(() => parsePrWatchConfig({ ...base, bogus: true }), /Unknown option "bogus"/);
+	assert.throws(() => parsePrWatchConfig({ repos: [{ repo: "noslash", path: "/abs" }] }), /owner\/name/);
+	assert.throws(() => parsePrWatchConfig({ repos: [{ repo: "o/r", path: "relative" }] }), /absolute path/);
+	assert.throws(() => parsePrWatchConfig({ repos: [{ repo: "o/r", path: "/abs", interval: "every day" }] }), /systemd time span/);
+	assert.throws(() => parsePrWatchConfig({ repos: [{ repo: "o/r", path: "/abs", mode: "vibes" }] }), /"mode"/);
+	assert.throws(() => parsePrWatchConfig({ repos: [{ repo: "o/r", path: "/abs", name: "bad name!" }] }), /name must match|must match/);
+	assert.throws(() => parsePrWatchConfig({
+		repos: [
+			{ name: "a", repo: "o/one", path: "/abs/one" },
+			{ name: "A", repo: "o/two", path: "/abs/two" },
+		],
+	}), /Duplicate repo name/);
+	assert.throws(() => parsePrWatchConfig({ repos: [{ repo: "o/r", path: "/abs", unknown: 1 }] }), /Unknown option "repos\[0\]\.unknown"/);
+});
+
+test("loadPrWatchConfig reads <agentDir>/pr-watch.json and defaults to empty when missing", (t) => {
+	const dir = tempDir(t);
+	assert.deepEqual(loadPrWatchConfig(dir).repos, []);
+	fs.writeFileSync(path.join(dir, "pr-watch.json"), JSON.stringify({ repos: [{ repo: "o/r", path: "/abs" }] }));
+	assert.equal(loadPrWatchConfig(dir).repos[0].name, "r");
+	fs.writeFileSync(path.join(dir, "pr-watch.json"), "{nope");
+	assert.throws(() => loadPrWatchConfig(dir), /Cannot parse/);
+});
+
+test("worktreePathFor builds sibling <checkout>-pr<N>", () => {
+	assert.equal(worktreePathFor("/home/u/dev/sap_operations", 228), "/home/u/dev/sap_operations-pr228");
+});
+
+test("acquireLock blocks a second poll and expires stale locks", (t) => {
+	const dir = tempDir(t);
+	const release = acquireLock(dir, "app", 1_000);
+	assert.throws(() => acquireLock(dir, "app", 1_000), /already running/);
+	// Stale lock (2h old) is reclaimed.
+	const staleAt = 1_000 + 61 * 60 * 1000;
+	const release2 = acquireLock(dir, "app", staleAt);
+	release();
+	release2();
+});
+
+test("state roundtrip keeps handled entries and backs up corrupt files", (t) => {
+	const dir = tempDir(t);
+	const file = path.join(dir, "state-app.json");
+	const state = emptyState();
+	state.handled[stateKey(1, "abc")] = { pr: 1, sha: "abc", at: 1, mode: "headless", worktree: "/wt", url: "u", title: "t" };
+	saveState(file, state);
+	assert.deepEqual(Object.keys(loadState(file).handled), [stateKey(1, "abc")]);
+	fs.writeFileSync(file, "garbage{");
+	assert.deepEqual(loadState(file).handled, {});
+	assert.ok(fs.readdirSync(dir).some((f) => f.startsWith("state-app.json.corrupt-")));
+});
+
+const samplePr: PrInfo = {
+	number: 228,
+	title: "Fix the thing",
+	url: "https://github.com/SAPonRHEL/sap_operations/pull/228",
+	headRefOid: "deadbeefcafe1234",
+	headRefName: "fix-thing",
+	baseRefName: "main",
+	author: "kksat",
+	isCrossRepository: false,
+};
+
+test("buildReviewPrompt is read-only, untrusted-code aware and embeds the deliverable", () => {
+	const repo = parsePrWatchConfig({ repos: [{ repo: "SAPonRHEL/sap_operations", path: "/abs", post: false }] }).repos[0];
+	const prompt = buildReviewPrompt(repo, samplePr, "/wt/sap_operations-pr228", "/state/reviews/x.md");
+	assert.match(prompt, /Review PR #228/);
+	assert.match(prompt, /gh pr diff 228 --repo SAPonRHEL\/sap_operations/);
+	assert.match(prompt, /untrusted/);
+	assert.match(prompt, /Do NOT post anything to GitHub/);
+	const posting = parsePrWatchConfig({ repos: [{ repo: "o/r", path: "/abs", post: true }] }).repos[0];
+	assert.match(buildReviewPrompt(posting, samplePr, "/wt", "/state/r.md"), /gh pr review 228/);
+});
+
+test("shellQuote single-quotes safely", () => {
+	assert.equal(shellQuote("plain"), "'plain'");
+	assert.equal(shellQuote("it's"), `'it'\\''s'`);
+});
+
+test("rendered units carry the poll command, PATH and the interval", () => {
+	const repo = parsePrWatchConfig({ repos: [{ repo: "SAPonRHEL/sap_operations", path: "/abs/repo with space", interval: "15min", name: "sap" }] }).repos[0];
+	const service = renderServiceUnit(repo, "/home/u/.linuxbrew/bin/pi", "/usr/bin:/bin", "/home/u");
+	assert.match(service, /ExecStart=\/home\/u\/\.linuxbrew\/bin\/pi -p --no-session "\/pr-watch poll sap"/);
+	assert.match(service, /WorkingDirectory=\/abs\/repo with space/);
+	assert.match(service, /Environment=PATH=\/usr\/bin:\/bin/);
+	const timer = renderTimerUnit(repo);
+	assert.match(timer, /OnUnitActiveSec=15min/);
+	assert.match(timer, /Persistent=true/);
+	assert.equal(timerUnitName("SAP_Ops"), "pi-pr-watch-sap_ops.timer");
+});
+
+function fakeRuntime(t: TestContext, prs: unknown[], launched: string[]): PollRuntime {
+	const dir = tempDir(t);
+	const checkout = path.join(dir, "checkout");
+	fs.mkdirSync(checkout);
+	return {
+		env: { PATH: "/usr/bin" },
+		piBin: "/usr/bin/pi",
+		now: () => 1_000,
+		spawnHeadless: (_piBin, args) => { launched.push(args[args.length - 1] as string); },
+		run: async (command, args) => {
+			if (command === "git" && args.includes("rev-parse")) return { stdout: `${checkout}\n`, stderr: "" };
+			if (command === "gh") return { stdout: JSON.stringify(prs), stderr: "" };
+			return { stdout: "", stderr: "" };
+		},
+	};
+}
+
+const sampleGhPr = {
+	number: 42,
+	title: "Add feature",
+	url: "https://github.com/o/r/pull/42",
+	headRefOid: "a".repeat(40),
+	headRefName: "feature",
+	baseRefName: "main",
+	author: { login: "kksat" },
+	isCrossRepository: false,
+	labels: [],
+	isDraft: false,
+};
+
+test("pollRepo skips dependabot, renovate, WIP/draft and ignored-label PRs without recording them", async (t) => {
+	const dir = tempDir(t);
+	const config = parsePrWatchConfig({
+		stateDir: path.join(dir, "state"),
+		repos: [{ repo: "o/r", path: path.join(dir, "checkout"), name: "app", mode: "headless", ignoreLabels: ["no-ai"], onlyAuthors: ["kksat"] }],
+	});
+	fs.mkdirSync(config.repos[0].path);
+	const ignoredPrs = [
+		{ ...sampleGhPr, number: 1, headRefOid: "1".repeat(40), author: { login: "dependabot[bot]" } },
+		{ ...sampleGhPr, number: 2, headRefOid: "2".repeat(40), author: { login: "app/renovate" } },
+		{ ...sampleGhPr, number: 3, headRefOid: "3".repeat(40), title: "[WIP] rework the module" },
+		{ ...sampleGhPr, number: 4, headRefOid: "4".repeat(40), title: "wip: rework" },
+		{ ...sampleGhPr, number: 5, headRefOid: "5".repeat(40), isDraft: true },
+		{ ...sampleGhPr, number: 6, headRefOid: "6".repeat(40), labels: [{ name: "No-AI" }] },
+		{ ...sampleGhPr, number: 7, headRefOid: "7".repeat(40), author: { login: "Someone-Else" } },
+	];
+	const launched: string[] = [];
+	const runtime = fakeRuntime(t, ignoredPrs, launched);
+	const outcome = await pollRepo(config.repos[0], config, runtime);
+	assert.deepEqual(outcome.errors, []);
+	assert.equal(outcome.launched.length, 0);
+	assert.deepEqual(outcome.ignored.map((i) => i.pr).sort(), [1, 2, 3, 4, 5, 6, 7]);
+	// nothing recorded, so a PR that stops being ignored later gets reviewed
+	const state = loadState(path.join(dir, "state", "state-app.json"));
+	assert.deepEqual(Object.keys(state.handled), []);
+
+	// toggle the built-ins off and drop the label filter: everything launches
+	const open = parsePrWatchConfig({
+		stateDir: path.join(dir, "state2"),
+		repos: [{ repo: "o/r", path: config.repos[0].path, name: "app", mode: "headless", ignoreBots: false, ignoreWip: false, ignoreLabels: [] }],
+	});
+	const launchedAll: string[] = [];
+	const openOutcome = await pollRepo(open.repos[0], open, fakeRuntime(t, ignoredPrs, launchedAll));
+	assert.equal(openOutcome.launched.length, ignoredPrs.length);
+	assert.equal(openOutcome.ignored.length, 0);
+});
+
+test("pollRepo launches one review per new head SHA and never relaunches", async (t) => {
+	const dir = tempDir(t);
+	const config = parsePrWatchConfig({
+		stateDir: path.join(dir, "state"),
+		repos: [{ repo: "o/r", path: path.join(dir, "checkout"), name: "app", mode: "headless" }],
+	});
+	fs.mkdirSync(config.repos[0].path);
+	const launched: string[] = [];
+	const runtime = fakeRuntime(t, [sampleGhPr], launched);
+	const first = await pollRepo(config.repos[0], config, runtime);
+	assert.deepEqual(first.errors, []);
+	assert.equal(first.launched.length, 1);
+	assert.equal(first.launched[0].pr, 42);
+	assert.equal(launched.length, 1);
+	assert.match(launched[0], /Review PR #42 on o\/r/);
+
+	const second = await pollRepo(config.repos[0], config, runtime);
+	assert.equal(second.launched.length, 0);
+	assert.equal(second.skipped, 1);
+	assert.equal(launched.length, 1);
+
+	// A force-push (new head SHA) triggers a fresh review.
+	const updated = { ...sampleGhPr, headRefOid: "b".repeat(40) };
+	const runtimeUpdated = fakeRuntime(t, [updated], launched);
+	const third = await pollRepo(config.repos[0], config, runtimeUpdated);
+	assert.equal(third.launched.length, 1);
+	assert.equal(launched.length, 2);
+});
+
+function tempAgentDir(t: TestContext, config: string): string {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-pr-watch-agent-"));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const previous = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = dir;
+	t.after(() => {
+		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previous;
+	});
+	fs.writeFileSync(path.join(dir, "pr-watch.json"), config);
+	return dir;
+}
+
+function collectCommand() {
+	let command: { description?: string; getArgumentCompletions?: (prefix: string) => Promise<unknown>; handler?: (args: string, ctx: unknown) => Promise<void> } | undefined;
+	extension({
+		registerCommand: (_name: string, cmd: typeof command) => { command = cmd; },
+		registerTool: () => {},
+		on: () => () => {},
+	} as Pick<ExtensionAPI, "registerCommand" | "registerTool" | "on"> as ExtensionAPI);
+	assert.ok(command);
+	return command!;
+}
+
+test("getArgumentCompletions survives a stale config that a running session cannot parse", async (t) => {
+	// Regression: config gained onlyAuthors while the old extension was loaded; pi crashed
+	// with an uncaught exception from getArgumentCompletions during autocomplete.
+	tempAgentDir(t, JSON.stringify({ repos: [{ repo: "o/r", path: "/abs", onlyAuthors: ["kksat"], futureOption: true }] }));
+	const command = collectCommand();
+	assert.deepEqual(await command.getArgumentCompletions?.("poll"), [
+		{ value: "poll", label: "poll" },
+	]);
+	assert.deepEqual(await command.getArgumentCompletions?.("poll "), []);
+});
+
+test("getArgumentCompletions completes repo names with a valid config", async (t) => {
+	tempAgentDir(t, JSON.stringify({ repos: [{ repo: "o/r", path: "/abs", name: "sap_operations" }] }));
+	const command = collectCommand();
+	const items = await command.getArgumentCompletions?.("poll sap") as Array<{ value: string }>;
+	assert.deepEqual(items.map((i) => i.value), ["poll sap_operations"]);
+});
+
+test("handler reports an invalid config without throwing", async (t) => {
+	tempAgentDir(t, "{ not json");
+	const command = collectCommand();
+	const messages: string[] = [];
+	const ctx = {
+		mode: "print",
+		ui: { notify: (msg: string) => messages.push(msg) },
+	} as unknown as ExtensionCommandContext;
+	const previousExitCode = process.exitCode;
+	process.exitCode = 0;
+	await command.handler?.("", ctx);
+	assert.equal(process.exitCode, 1);
+	process.exitCode = previousExitCode;
+});
+
+test("parseGitHubRepoUrl handles ssh, https, enterprise and rejects non-GitHub", () => {
+	assert.equal(parseGitHubRepoUrl("git@github.com:SAPonRHEL/sap_operations.git"), "SAPonRHEL/sap_operations");
+	assert.equal(parseGitHubRepoUrl("git@github.com:SAPonRHEL/sap_operations"), "SAPonRHEL/sap_operations");
+	assert.equal(parseGitHubRepoUrl("https://github.com/SAPonRHEL/sap_operations.git"), "SAPonRHEL/sap_operations");
+	assert.equal(parseGitHubRepoUrl("ssh://git@github.com/SAPonRHEL/sap_operations.git"), "SAPonRHEL/sap_operations");
+	assert.equal(parseGitHubRepoUrl("https://ghe.example.com/org/team/repo.git"), undefined);
+	assert.equal(parseGitHubRepoUrl("https://ghe.example.com/org/repo.git"), "ghe.example.com/org/repo");
+	assert.equal(parseGitHubRepoUrl("not a url"), undefined);
+	assert.ok(isValidRepoSpec("owner/repo"));
+	assert.ok(isValidRepoSpec("host.example.com/owner/repo"));
+	assert.ok(!isValidRepoSpec("owner/repo/extra/deep"));
+	assert.ok(!isValidRepoSpec("owner repo"));
+	assert.equal(sanitizeName("SAP Operations!"), "sap-operations");
+});
+
+test("planAdd adds a repo, derives a unique name, and detects existing entries", () => {
+	const added = planAdd({ configText: "{}", path: "/abs/main", repo: "octo/hello" });
+	assert.equal(added.kind, "added");
+	if (added.kind !== "added") return;
+	assert.equal(added.name, "hello");
+	assert.deepEqual(JSON.parse(added.text).repos, [{ name: "hello", repo: "octo/hello", path: path.resolve("/abs/main") }]);
+
+	// Second repo sanitizes; name collision gets a numeric suffix
+	const twice = planAdd({ configText: added.text, path: "/abs/other", repo: "octo/other-project" });
+	assert.equal(twice.kind, "added");
+	const hello2 = planAdd({ configText: twice.kind === "added" ? twice.text : added.text, path: "/abs/main2", repo: "octo2/hello" });
+	assert.equal(hello2.kind, "added");
+	if (hello2.kind === "added") assert.equal(hello2.name, "hello-2");
+
+	// Same repo again -> exists, no duplicate, config untouched
+	const again = planAdd({ configText: added.text, path: "/elsewhere", repo: "octo/hello" });
+	assert.equal(again.kind, "exists");
+	if (again.kind === "exists") assert.equal(again.name, "hello");
+
+	// Explicit name override; invalid and duplicate names rejected
+	const named = planAdd({ configText: "{}", path: "/abs", repo: "o/r", name: "my-name" });
+	assert.equal(named.kind === "added" && named.name, "my-name");
+	assert.throws(() => planAdd({ configText: "{}", path: "/abs", repo: "o/r", name: "bad name!" }), /Invalid name/);
+	assert.throws(() => planAdd({ configText: added.text, path: "/abs/x", repo: "o/r2", name: "hello" }), /already used/);
+	assert.throws(() => planAdd({ configText: "{ not json", path: "/abs", repo: "o/r" }), /not valid JSON/);
+	assert.throws(() => planAdd({ configText: "[]", path: "/abs", repo: "o/r" }), /JSON object/);
+});
+
+test("resolveMainCheckout and resolveRemote follow a worktree back to the primary checkout", async (t) => {
+	const dir = tempDir(t);
+	const main = path.join(dir, "main");
+	fs.mkdirSync(main);
+	const { execFileSync } = await import("node:child_process");
+	const git = (args: string[], cwd: string) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+	git(["init", "-q"], main);
+	git(["commit", "-qm", "init", "--allow-empty"], main);
+	git(["remote", "add", "origin", "git@github.com:octo/hello.git"], main);
+	const wt = path.join(dir, "wt");
+	git(["worktree", "add", "-q", wt], main);
+
+	const run = async (command: string, args: string[], opts: { cwd?: string } = {}) => ({
+		stdout: execFileSync(command, args, { encoding: "utf8", cwd: opts.cwd }),
+		stderr: "",
+	});
+
+	// The linked worktree resolves back to the primary checkout.
+	const wtRoot = (await run("git", ["-C", wt, "rev-parse", "--show-toplevel"], {})).stdout.trim();
+	assert.equal(wtRoot, wt);
+	assert.equal(await resolveMainCheckout(wtRoot, run), fs.realpathSync(main));
+	assert.equal(await resolveMainCheckout(main, run), fs.realpathSync(main));
+
+	const remote = await resolveRemote(fs.realpathSync(main), run);
+	assert.equal(remote?.name, "origin");
+	assert.equal(parseGitHubRepoUrl(remote?.url ?? ""), "octo/hello");
+});
+
+test("/pr-watch add registers the primary checkout from inside a worktree", async (t) => {
+	const dir = tempDir(t);
+	const main = path.join(dir, "proj");
+	fs.mkdirSync(main);
+	const { execFileSync } = await import("node:child_process");
+	const git = (args: string[], cwd: string) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+	git(["init", "-q"], main);
+	git(["commit", "-qm", "init", "--allow-empty"], main);
+	git(["remote", "add", "origin", "git@github.com:octo/added-wt.git"], main);
+	const wt = path.join(dir, "proj-wt");
+	git(["worktree", "add", "-q", wt, "-b", "wt-branch"], main);
+
+	const agentDir = tempAgentDir(t, "{}");
+	const command = collectCommand();
+	const messages: string[] = [];
+	const ctx = {
+		cwd: wt, // the session runs inside the worktree
+		mode: "tui",
+		ui: { notify: (msg: string) => messages.push(msg) },
+	} as unknown as ExtensionCommandContext;
+	await command.handler?.("add", ctx);
+	const written = JSON.parse(fs.readFileSync(path.join(agentDir, "pr-watch.json"), "utf8")) as { repos: Array<Record<string, string>> };
+	assert.deepEqual(written.repos, [{ name: "added-wt", repo: "octo/added-wt", path: fs.realpathSync(main) }]);
+	// Running add again is idempotent
+	messages.length = 0;
+	await command.handler?.("add", ctx);
+	assert.match(messages.join("\n"), /Already configured/);
+	assert.equal(JSON.parse(fs.readFileSync(path.join(agentDir, "pr-watch.json"), "utf8")).repos.length, 1);
+});

@@ -1,0 +1,28 @@
+{
+	"name": "pi-extension-pr-watch",
+	"version": "0.1.0",
+	"description": "pi extension: poll GitHub repos for new PRs on a systemd user timer and start an interactive or headless pi review per PR",
+	"type": "module",
+	"keywords": [
+		"pi-package",
+		"pi-extension",
+		"pr",
+		"review",
+		"systemd"
+	],
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/kksat/pi-agent-extensions.git",
+		"directory": "packages/pr-watch"
+	},
+	"peerDependencies": {
+		"@earendil-works/pi-coding-agent": "*",
+		"typebox": "*"
+	},
+	"pi": {
+		"extensions": [
+			"./index.ts"
+		]
+	},
+	"license": "GPL-3.0-only"
+}

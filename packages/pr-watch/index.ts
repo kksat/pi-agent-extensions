@@ -1,0 +1,311 @@
+/* SPDX-License-Identifier: GPL-3.0-only
+SPDX-FileCopyrightText: 2026 Kirill Satarin (@kksat)
+*/
+
+/**
+ * pi PR Watch — poll GitHub repos for newly opened (or updated) PRs and start a
+ * pi review agent per PR, optionally on a systemd user timer.
+ *
+ * Commands (`/pr-watch` with no arguments shows `list`):
+ *   /pr-watch list             - configured repos, timer state, handled PRs
+ *   /pr-watch install [name]   - write + enable the per-repo systemd --user timer (all enabled repos when omitted)
+ *   /pr-watch uninstall [name] - disable + remove the per-repo timer
+ *   /pr-watch poll [name]      - run one poll cycle now (this is what the timer invokes)
+ *   /pr-watch add [repo] [name] - add the repo of the current session (worktrees resolve to the primary checkout)
+ *   /pr-watch help             - command help
+ *
+ * Configuration: `<agentDir>/pr-watch.json` — see config.ts for the schema.
+ * State: `<stateDir>/state-<name>.json` (default `~/.local/state/pi-pr-watch/`).
+ */
+
+import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { isValidRepoSpec, parseGitHubRepoUrl, planAdd, resolveMainCheckout, resolveRemote } from "./add.ts";
+import { loadPrWatchConfig, type PrWatchConfig, type RepoConfig } from "./config.ts";
+import { defaultRuntime, defaultRun, pollRepo } from "./poll.ts";
+import { loadState, stateFile } from "./state.ts";
+import { enableLinger, installTimer, resolvePiBin, timerState, uninstallTimer, timerUnitName } from "./units.ts";
+
+function say(ctx: ExtensionCommandContext, message: string, level: "info" | "warning" | "error" = "info"): void {
+	if (ctx.mode === "tui" || ctx.mode === "rpc") ctx.ui.notify(message, level);
+	else if (level === "error") console.error(message);
+	else console.log(message);
+}
+
+function pickRepos(config: PrWatchConfig, name: string | undefined, { enabledOnly }: { enabledOnly: boolean }): RepoConfig[] {
+	if (name) {
+		const repo = config.repos.find((r) => r.name.toLowerCase() === name.toLowerCase());
+		if (!repo) throw new Error(`No repo named "${name}" in pr-watch.json (have: ${config.repos.map((r) => r.name).join(", ") || "none"}).`);
+		return [repo];
+	}
+	return config.repos.filter((r) => !enabledOnly || r.enabled);
+}
+
+async function checkGitCheckout(repo: RepoConfig, run: (cmd: string, args: string[]) => Promise<{ stdout: string; stderr: string }>): Promise<void> {
+	if (!fs.existsSync(repo.path)) throw new Error(`${repo.path} does not exist.`);
+	try {
+		const top = await run("git", ["-C", repo.path, "rev-parse", "--show-toplevel"]);
+		if (!top.stdout.trim()) throw new Error("not a git checkout");
+	} catch (error) {
+		throw new Error(`${repo.path} is not a git checkout: ${(error as Error).message.split("\n")[0]}`);
+	}
+}
+
+const HELP_TEXT = [
+	"👀 PR Watch commands:",
+	"",
+	"/pr-watch                       Show this list of repos, timers and handled PRs",
+	"/pr-watch list                  Configured repos, timer state, handled PRs, last poll result",
+	"/pr-watch install [name]        Write + enable the per-repo systemd --user timer",
+	"                                (all enabled repos when [name] is omitted). Idempotent.",
+	"/pr-watch uninstall [name]      Disable + remove the per-repo timer (all configured repos when omitted)",
+	"/pr-watch poll [name]           Run one poll cycle now: fetch open PRs, create/reuse pr<N> worktrees,",
+	"                                launch the configured review agent (all enabled repos when omitted).",
+	"                                This is what the timer invokes; safe to run by hand.",
+	"/pr-watch add [owner/repo] [name]   Add the repo of the current session (a worktree session adds its",
+	"                                primary checkout). Infers owner/repo from origin, else the sole remote.",
+	"                                Optional [owner/repo] overrides detection; [name] overrides the id.",
+	"/pr-watch help                  Show this help",
+	"",
+	"Configuration: <agentDir>/pr-watch.json (repos[] with repo, path, interval, model, mode,",
+	"post, enabled, rexSession, ignoreBots, ignoreWip, ignoreLabels, onlyAuthors;",
+	"top-level defaults and stateDir). See packages/pr-watch/README.md.",
+	"",
+	"Each newly seen PR head SHA gets one review agent (rex tab | tmux window | detached headless pi -p).",
+	"Dependabot/renovate, draft and WIP PRs, PRs outside onlyAuthors, and PRs carrying ignoreLabels are",
+	"skipped (nothing recorded, so they become eligible once un-ignored).",
+	"Review markdown lands in <stateDir>/reviews/, logs in <stateDir>/logs/. Reviews are never relaunched",
+	"for the same head SHA; a force-push triggers a fresh review. post: true publishes via gh pr review.",
+].join("\n");
+
+/** `/pr-watch add [owner/repo] [name]` — register the repo of the current session (a worktree resolves to its primary checkout). */
+async function handleAdd(ctx: ExtensionCommandContext, repoArg: string | undefined, nameArg: string | undefined): Promise<void> {
+	const gitRoot = await defaultRun("git", ["-C", ctx.cwd, "rev-parse", "--show-toplevel"]).then((r) => r.stdout.trim(), () => "");
+	if (!gitRoot) throw new Error(`Not inside a git repository: ${ctx.cwd}`);
+	const mainCheckout = await resolveMainCheckout(gitRoot, defaultRun);
+
+	let repo = repoArg;
+	let remoteNote = "";
+	if (repo === undefined) {
+		const remote = await resolveRemote(mainCheckout, defaultRun);
+		if (!remote) {
+			throw new Error("Cannot determine the GitHub remote (need `origin` or exactly one remote). Pass it explicitly: /pr-watch add owner/repo");
+		}
+		const parsed = parseGitHubRepoUrl(remote.url);
+		if (!parsed) {
+			throw new Error(`Cannot parse a GitHub repository from ${remote.name} (${remote.url}). Pass it explicitly: /pr-watch add owner/repo`);
+		}
+		repo = parsed;
+		remoteNote = ` (from ${remote.name}: ${remote.url})`;
+	} else if (!isValidRepoSpec(repo)) {
+		throw new Error(`Invalid repo "${repo}"; expected owner/repo or host/owner/repo.`);
+	}
+
+	const configPath = path.join(getAgentDir(), "pr-watch.json");
+	const configText = fs.existsSync(configPath) ? fs.readFileSync(configPath, "utf8") : undefined;
+	const plan = planAdd({ configText, path: mainCheckout, repo, name: nameArg });
+	if (plan.kind === "exists") {
+		say(ctx, `Already configured as "${plan.name}" (${plan.repo}) at ${plan.path}.`);
+		return;
+	}
+	fs.writeFileSync(configPath, plan.text);
+	say(ctx, [
+		`Added "${plan.name}" to ${configPath}:`,
+		`  repo: ${plan.repo}${remoteNote}`,
+		`  path: ${plan.path}`,
+		"Interval, model, mode and the rest come from defaults (or built-in defaults); see /pr-watch help.",
+		`Timer not installed yet; run /pr-watch install ${plan.name}.`,
+	].join("\n"));
+}
+
+async function handleList(ctx: ExtensionCommandContext, config: PrWatchConfig): Promise<void> {
+	const lines: string[] = [`Config: ${getAgentDir()}/pr-watch.json`, `State:  ${config.stateDir}`, ""];
+	if (config.repos.length === 0) {
+		lines.push("No repos configured. Add a \"repos\" array to pr-watch.json.");
+		say(ctx, lines.join("\n"));
+		return;
+	}
+	for (const repo of config.repos) {
+		const timer = await timerState(repo.name).catch(() => ({ installed: false as const }));
+		let handled = 0;
+		let lastPoll = "never";
+		try {
+			const state = loadState(stateFile(config.stateDir, repo.name));
+			handled = Object.keys(state.handled).length;
+			if (state.lastPoll) {
+				const status = state.lastPoll.ok ? "ok" : "failed";
+				lastPoll = `${new Date(state.lastPoll.at).toISOString()} (${status}${state.lastPoll.message ? `: ${state.lastPoll.message}` : ""})`;
+			}
+		} catch { /* state unreadable; shown as never */ }
+		lines.push(
+			`${repo.name}${repo.enabled ? "" : " (disabled)"}`,
+			`  repo: ${repo.repo}`,
+			`  path: ${repo.path}`,
+			`  every: ${repo.interval}   model: ${repo.model}   mode: ${repo.mode}   post: ${repo.post}${repo.rexSession ? `   rex: ${repo.rexSession}` : ""}${repo.onlyAuthors?.length ? `   onlyAuthors: ${repo.onlyAuthors.join(",")}` : ""}`,
+			timer.installed
+				? `  timer: ${timerUnitName(repo.name)} — enabled ${timer.enabled}, active ${timer.active}`
+				: `  timer: not installed (run /pr-watch install ${repo.name})`,
+			`  handled PRs: ${handled}   last poll: ${lastPoll}`,
+		);
+	}
+	say(ctx, lines.join("\n"));
+}
+
+async function handleInstall(ctx: ExtensionCommandContext, config: PrWatchConfig, name: string | undefined): Promise<void> {
+	const targets = pickRepos(config, name, { enabledOnly: !name });
+	if (targets.length === 0) {
+		say(ctx, "Nothing to install: no enabled repos in pr-watch.json.", "warning");
+		return;
+	}
+	const piBin = await resolvePiBin();
+	const lines: string[] = [];
+	let failures = 0;
+	for (const repo of targets) {
+		try {
+			await checkGitCheckout(repo, defaultRun);
+			const result = await installTimer(repo, piBin);
+			lines.push(`✓ ${result.repo}: ${result.detail}`);
+		} catch (error) {
+			failures++;
+			lines.push(`✗ ${repo.repo}: ${(error as Error).message}`);
+		}
+	}
+	lines.push(await enableLinger());
+	say(ctx, lines.join("\n"), failures > 0 ? "error" : "info");
+	if (failures > 0 && (ctx.mode === "print" || ctx.mode === "json")) process.exitCode = 1;
+}
+
+async function handleUninstall(ctx: ExtensionCommandContext, config: PrWatchConfig, name: string | undefined): Promise<void> {
+	const targets = pickRepos(config, name, { enabledOnly: false });
+	const lines: string[] = [];
+	let failures = 0;
+	for (const repo of targets) {
+		try {
+			const result = await uninstallTimer(repo);
+			lines.push(`✓ ${result.repo}: ${result.detail}`);
+		} catch (error) {
+			failures++;
+			lines.push(`✗ ${repo.repo}: ${(error as Error).message}`);
+		}
+	}
+	say(ctx, lines.join("\n"), failures > 0 ? "error" : "info");
+	if (failures > 0 && (ctx.mode === "print" || ctx.mode === "json")) process.exitCode = 1;
+}
+
+async function handlePoll(ctx: ExtensionCommandContext, config: PrWatchConfig, name: string | undefined): Promise<void> {
+	const targets = pickRepos(config, name, { enabledOnly: !name });
+	if (targets.length === 0) {
+		say(ctx, "Nothing to poll: no enabled repos in pr-watch.json.", "warning");
+		return;
+	}
+	const runtime = await defaultRuntime();
+	const lines: string[] = [];
+	let failures = 0;
+	for (const repo of targets) {
+		const outcome = await pollRepo(repo, config, runtime);
+		for (const launched of outcome.launched) {
+			lines.push(`✓ ${repo.name}: PR #${launched.pr} (${launched.sha}) review started — ${launched.where}`);
+		}
+		for (const ignored of outcome.ignored) {
+			lines.push(`– ${repo.name}: PR #${ignored.pr} ignored (${ignored.reason})`);
+		}
+		if (outcome.launched.length === 0 && outcome.errors.length === 0) {
+			lines.push(`✓ ${repo.name}: no new PRs (${outcome.skipped} already handled, ${outcome.ignored.length} ignored)`);
+		}
+		for (const error of outcome.errors) {
+			failures++;
+			lines.push(`✗ ${repo.name}: ${error}`);
+		}
+	}
+	say(ctx, lines.join("\n"), failures > 0 ? "error" : "info");
+	if (failures > 0 && (ctx.mode === "print" || ctx.mode === "json")) process.exitCode = 1;
+}
+
+export default function (pi: ExtensionAPI) {
+	// Re-read on every invocation so edits to pr-watch.json apply without /reload.
+	// Must never throw: pi does not catch completion errors and an exception kills the session.
+	const tryConfig = (): PrWatchConfig | undefined => {
+		try {
+			return loadPrWatchConfig(getAgentDir());
+		} catch {
+			return undefined;
+		}
+	};
+	// Throws the original loadPrWatchConfig error; the handler reports it verbatim.
+	const getConfig = (): PrWatchConfig => loadPrWatchConfig(getAgentDir());
+
+	pi.registerCommand("pr-watch", {
+		description: "Watch GitHub repos for new PRs and start pi review agents: list | install [name] | uninstall [name] | poll [name] | add [owner/repo] [name] | help",
+		getArgumentCompletions: async (prefix: string) => {
+			try {
+				const tokens = prefix.trimStart().split(/\s+/);
+				const subcommands = ["list", "install", "uninstall", "poll", "add", "help"];
+				const completeRepoName = (head: string) => {
+					const cfg = tryConfig();
+					if (!cfg) return [];
+					const partial = (tokens[1] ?? "").toLowerCase();
+					return cfg.repos
+						.filter((repo) => repo.name.toLowerCase().startsWith(partial))
+						.map((repo) => ({ value: `${head} ${repo.name}`, label: repo.name, description: repo.repo }));
+				};
+				if (tokens.length <= 1) {
+					const partial = (tokens[0] ?? "").toLowerCase();
+					return subcommands
+						.filter((sub) => sub.startsWith(partial))
+						.map((sub) => ({ value: sub, label: sub }));
+				}
+				const head = tokens[0].toLowerCase();
+				if (head === "install" || head === "uninstall" || head === "poll") return completeRepoName(head);
+				return [];
+			} catch {
+				// Never propagate into pi's autocomplete pipeline.
+				return [];
+			}
+		},
+		handler: async (args: string, ctx: ExtensionCommandContext) => {
+			const [subRaw, ...rest] = args.trim().split(/\s+/).filter(Boolean);
+			const sub = (subRaw ?? "list").toLowerCase();
+			const name = rest[0];
+			let cfg: PrWatchConfig;
+			try {
+				cfg = getConfig();
+			} catch (error) {
+				say(ctx, (error as Error).message, "error");
+				if (ctx.mode === "print" || ctx.mode === "json") process.exitCode = 1;
+				return;
+			}
+			try {
+				switch (sub) {
+					case "list":
+						await handleList(ctx, cfg);
+						return;
+					case "install":
+						await handleInstall(ctx, cfg, name);
+						return;
+					case "uninstall":
+						await handleUninstall(ctx, cfg, name);
+						return;
+					case "poll":
+						await handlePoll(ctx, cfg, name);
+						return;
+					case "add":
+						await handleAdd(ctx, name, rest[1]);
+						return;
+					case "help":
+					case "--help":
+					case "-h":
+						say(ctx, HELP_TEXT);
+						return;
+					default:
+						say(ctx, `Unknown subcommand "${sub}". Usage: /pr-watch [list | install [name] | uninstall [name] | poll [name] | add [owner/repo] [name] | help]`, "error");
+						if (ctx.mode === "print" || ctx.mode === "json") process.exitCode = 1;
+				}
+			} catch (error) {
+				say(ctx, (error as Error).message, "error");
+				if (ctx.mode === "print" || ctx.mode === "json") process.exitCode = 1;
+			}
+		},
+	});
+}
