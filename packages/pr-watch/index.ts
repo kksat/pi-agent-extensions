@@ -27,9 +27,47 @@ import * as path from "node:path";
 import { isValidRepoSpec, parseGitHubRepoUrl, planAdd, planAddModel, planRemoveModel, resolveMainCheckout, resolveRemote, sanitizeName, scopedModelCandidates } from "./add.ts";
 import { isValidName } from "./config.ts";
 import { loadPrWatchConfig, type PrWatchConfig, type RepoConfig } from "./config.ts";
+import { createPr, mergePr, parseMergeArgs, parsePrNumber, rebaseOnDefault, setDraft, PR_HELP } from "./pr.ts";
 import { defaultRuntime, defaultRun, pollRepo } from "./poll.ts";
 import { loadState, stateFile } from "./state.ts";
 import { enableLinger, installTimer, resolvePiBin, timerState, uninstallTimer, timerUnitName } from "./units.ts";
+
+async function handlePrRebase(ctx: ExtensionCommandContext, pi: ExtensionAPI): Promise<void> {
+	const root = ctx.cwd;
+	const outcome = await rebaseOnDefault(root, defaultRun);
+	if (outcome.status === "up-to-date") {
+		say(ctx, outcome.detail);
+		return;
+	}
+	if (outcome.status === "rebased") {
+		say(ctx, outcome.detail);
+		return;
+	}
+	const root2 = await defaultRun("git", ["-C", root, "rev-parse", "--show-toplevel"]).then((r) => r.stdout.trim(), () => root);
+	const commits = await defaultRun("git", ["-C", root2, "log", "--oneline", `${outcome.autoOnto}..HEAD`]).then((r) => r.stdout.trim(), () => "");
+	const message = [
+		`${outcome.detail}`,
+		`Checkout (the rebase is PAUSED here): ${root2}`,
+		"Conflicted files:",
+		...(outcome.conflicts ?? []).map((f) => `- ${f}`),
+		`Branch: ${outcome.branch ?? "(current)"}  Onto: ${outcome.autoOnto}`,
+		"Commits being replayed:",
+		commits || "(unknown)",
+		"",
+		"Instructions:",
+		"1. Resolve each conflicted file semantically: understand what both sides are doing and keep both intents; do not blindly pick ours or theirs.",
+		"2. git add the resolved files.",
+		"3. Continue the rebase: GIT_EDITOR=true git rebase --continue (repeat for further conflicts until it finishes).",
+		"4. Verify: git status (clean), git log --oneline " + outcome.autoOnto + "..HEAD",
+		"Report what you resolved and how; flag anything ambiguous. Do not push.",
+	].join("\n");
+	if (typeof pi.sendUserMessage === "function") {
+		pi.sendUserMessage(message, { deliverAs: "followUp" });
+		say(ctx, `Rebase paused on ${outcome.conflicts?.length ?? "?"} conflict(s); the agent will resolve them.`);
+	} else {
+		say(ctx, message, "warning");
+	}
+}
 
 function say(ctx: ExtensionCommandContext, message: string, level: "info" | "warning" | "error" = "info"): void {
 	if (ctx.mode === "tui" || ctx.mode === "rpc") ctx.ui.notify(message, level);
@@ -358,6 +396,77 @@ export default function (pi: ExtensionAPI) {
 	};
 	// Throws the original loadPrWatchConfig error; the handler reports it verbatim.
 	const getConfig = (): PrWatchConfig => loadPrWatchConfig(getAgentDir());
+
+	pi.registerCommand("pr", {
+		description: "Pull-request helpers for the current branch: create [title...] | merge [number] [method] [--auto] [--delete-branch] | wip [number] | ready [number] | rebase | help",
+		getArgumentCompletions: async (prefix: string) => {
+			const subcommands = ["create", "merge", "wip", "ready", "rebase", "help"];
+			const tokens = prefix.trimStart().split(/\s+/);
+			if (tokens.length <= 1) {
+				const partial = (tokens[0] ?? "").toLowerCase();
+				return subcommands.filter((s) => s.startsWith(partial)).map((s) => ({ value: s, label: s }));
+			}
+			const head = tokens[0].toLowerCase();
+			if (head === "merge" && tokens.length === 2) {
+				const partial = tokens[1].toLowerCase();
+				return ["squash", "rebase", "merge", "--auto", "--delete-branch"]
+					.filter((o) => o.startsWith(partial))
+					.map((o) => ({ value: `merge ${o}`, label: o }));
+			}
+			return [];
+		},
+		handler: async (args: string, ctx: ExtensionCommandContext) => {
+			const [subRaw, ...rest] = args.trim().split(/\s+/).filter(Boolean);
+			const sub = (subRaw ?? "help").toLowerCase();
+			try {
+				switch (sub) {
+					case "create": {
+						const title = rest.join(" ").trim() || undefined;
+						const result = await createPr(ctx.cwd, defaultRun, title);
+						if (result.alreadyExists) {
+							say(ctx, `PR already exists for this branch: #${result.alreadyExists.number} ${result.alreadyExists.title} — ${result.alreadyExists.url}`);
+						} else {
+							say(ctx, `Created PR: ${result.url ?? "(see output above)"}`);
+						}
+						return;
+					}
+					case "merge": {
+						const parsed = parseMergeArgs(rest.join(" "));
+						const result = await mergePr(ctx.cwd, defaultRun, parsed);
+						say(ctx, `Merged with ${result.method}${result.repoMessage ? `\n${result.repoMessage}` : ""}`);
+						return;
+					}
+					case "wip": {
+						const number = parsePrNumber(rest[0]);
+						const { pr, message } = await setDraft(ctx.cwd, defaultRun, number, true);
+						say(ctx, `PR #${pr.number} is now a draft. ${message}`.trim());
+						return;
+					}
+					case "ready": {
+						const number = parsePrNumber(rest[0]);
+						const { pr, message } = await setDraft(ctx.cwd, defaultRun, number, false);
+						say(ctx, `PR #${pr.number} is ready for review. ${message}`.trim());
+						return;
+					}
+					case "rebase": {
+						await handlePrRebase(ctx, pi);
+						return;
+					}
+					case "help":
+					case "--help":
+					case "-h":
+						say(ctx, PR_HELP);
+						return;
+					default:
+						say(ctx, `Unknown /pr subcommand "${sub}".\n${PR_HELP}`, "error");
+						if (ctx.mode === "print" || ctx.mode === "json") process.exitCode = 1;
+				}
+			} catch (error) {
+				say(ctx, (error as Error).message, "error");
+				if (ctx.mode === "print" || ctx.mode === "json") process.exitCode = 1;
+			}
+		},
+	});
 
 	pi.registerCommand("pr-watch", {
 		description: "Watch GitHub repos for new PRs and start pi review agents: list | install [name] | uninstall [name] | poll [name] | add [owner/repo] [name] | model [repo] | unmodel [repo] [alias] | help",

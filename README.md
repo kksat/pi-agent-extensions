@@ -17,7 +17,7 @@ A collection of custom [pi](https://pi.dev) packages, each installable separatel
 | [`packages/tokens-per-minute`](./packages/tokens-per-minute) | Show tokens per minute in the bottom status bar |
 | [`packages/conversation-editor`](./packages/conversation-editor) | Open the whole conversation in an external editor (ctrl+alt+g) |
 | [`packages/enmaas-thought-signatures`](./packages/enmaas-thought-signatures) | Replay Google thought signatures for Gemini models on EnMaaS's OpenAI-compatible gateway |
-| [`packages/pr-watch`](./packages/pr-watch) | Poll GitHub repos for new PRs on a systemd user timer and launch per-PR pi review agents |
+| [`packages/pr-watch`](./packages/pr-watch) | PR lifecycle helpers (`/pr create|merge|wip|ready|rebase`) and PR watching on a systemd user timer that launches per-PR pi review agents |
 
 ## Install
 

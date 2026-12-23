@@ -1,6 +1,9 @@
 # pi-extension-pr-watch
 
-Poll GitHub repos for newly opened (or updated) PRs and start a [pi](https://pi.dev) review agent for each one — optionally on a systemd user timer, so no daemon has to stay running.
+Two command families over GitHub PRs:
+
+- **`/pr-watch`** — poll GitHub repos for newly opened (or updated) PRs and start a [pi](https://pi.dev) review agent for each one — optionally on a systemd user timer, so no daemon has to stay running.
+- **`/pr`** — non-interactive, deterministic PR helpers for the current branch (`gh` + `git`): create, merge, wip, ready, rebase.
 
 Every newly seen PR head SHA gets exactly one review agent. Re-pushes (new head SHA) trigger a fresh review; a PR whose head never moves is never relaunched.
 
@@ -99,9 +102,22 @@ Unknown fields are rejected, like `worktree.json`.
 
 The generated service runs `pi -p --no-session "/pr-watch poll <name>"` with your interactive `PATH` captured at install time (so `gh`, `pi`, `rex`, tmux are found). Re-run `install` after moving those binaries.
 
+## /pr commands
+
+Operate on the current branch (or an explicit PR number) from the current checkout. Everything is non-interactive; nothing force-pushes and `--admin` is never used.
+
+| Command | Description |
+|---|---|
+| `/pr create [title...]` | Push the current branch (uses its upstream when set, else `origin`/sole remote) and open a PR with `gh pr create --fill`; an argument overrides the title. Idempotent: if a PR for the branch already exists, prints it instead of creating a duplicate. Refuses on a dirty tree or the default branch. |
+| `/pr merge [number] [method] [flags]` | Merge the PR (current branch's PR when no number). Method `squash`/`rebase`/`merge` auto-detected from repo settings (squash > rebase > merge). Flags: `--auto` (merge once requirements pass), `--delete-branch`. Refuses on closed/merged or draft PRs. Never uses `--admin`. |
+| `/pr wip [number]` | Convert the PR to draft (`gh pr ready --undo`). Without a number, the current branch's PR. |
+| `/pr ready [number]` | Mark the PR ready for review (`gh pr ready`). |
+| `/pr rebase` | Rebase the current branch onto `origin/<default-branch>` (default branch via `gh repo view`). Refuses on a dirty tree or an in-progress rebase/merge. A clean rebase is mechanical; conflicts pause the rebase and are handed to the agent (followUp message) for semantic resolution with the current model. |
+| `/pr help` | Command help. |
+
 ## Notes and caveats
 
-- Requires `gh` (authenticated) and network access. Reviews from fork PRs (`isCrossRepository`) work the same — the diff is fetched fresh from GitHub.
+- This workflow requires `gh` (authenticated) and network access. Reviews from fork PRs (`isCrossRepository`) work the same — the diff is fetched fresh from GitHub.
 - Re-running `/pr-watch poll` while one is in flight is refused via a lock file (stale after 60 minutes).
 - Ignored PRs are reported as `PR #N ignored (<reason>)` and are not written to state — un-drafting or re-labeling a PR makes it eligible again. To silence a permanently ignored class of PRs, set `ignoreBots`/`ignoreWip` to `false` or add `ignoreLabels` per repo or in `defaults`.
 

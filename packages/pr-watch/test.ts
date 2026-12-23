@@ -17,6 +17,17 @@ import {
 import { isValidRepoSpec, parseGitHubRepoUrl, planAdd, planAddModel, planRemoveModel, resolveMainCheckout, resolveRemote, sanitizeName, scopedModelCandidates } from "./add.ts";
 import extension from "./index.ts";
 import { acquireLock, loadState, saveState, stateKey, emptyState } from "./state.ts";
+import {
+	chooseMergeMethod,
+	createPr,
+	mergePr,
+	parseMergeArgs,
+	parsePrNumber,
+	rebaseOnDefault,
+	resolvePr,
+	setDraft,
+	type Run,
+} from "./pr.ts";
 import { buildReviewPrompt, shellQuote, type PrInfo } from "./prompt.ts";
 import { renderServiceUnit, renderTimerUnit, timerUnitName, type UnitResult } from "./units.ts";
 import { pollRepo, type PollRuntime } from "./poll.ts";
@@ -622,4 +633,165 @@ test("/pr-watch unmodel removes a model by alias, refuses to remove the last one
 	await command.handler?.("unmodel app neon", ctx);
 	const after = JSON.parse(fs.readFileSync(path.join(dir, "pr-watch.json"), "utf8"));
 	assert.deepEqual(after.repos[0].models, [{ alias: "neon", model: "google-vertex/gemini-4-neon" }]);
+});
+
+test("parsePrNumber and parseMergeArgs parse numbers, methods and flags", () => {
+	assert.equal(parsePrNumber("42"), 42);
+	assert.equal(parsePrNumber("#7"), 7);
+	assert.throws(() => parsePrNumber("nope"), /not a PR number/);
+	assert.throws(() => parsePrNumber("0"), /valid PR number/);
+	assert.deepEqual(parseMergeArgs(""), { auto: false, deleteBranch: false });
+	assert.deepEqual(parseMergeArgs("#42 squash"), { number: 42, method: "squash", auto: false, deleteBranch: false });
+	assert.deepEqual(parseMergeArgs("42 rebase --auto --delete-branch"), { number: 42, method: "rebase", auto: true, deleteBranch: true });
+	assert.throws(() => parseMergeArgs("squash squash"), /Multiple merge methods/);
+	assert.throws(() => parseMergeArgs("1 2"), /Multiple PR numbers/);
+	assert.throws(() => parseMergeArgs("bogus"), /Unrecognized argument/);
+});
+
+test("chooseMergeMethod honors request, then squash>rebase>merge, and errors when nothing is allowed", () => {
+	assert.equal(chooseMergeMethod({ squashMergeAllowed: true, rebaseMergeAllowed: true, mergeCommitAllowed: true }), "squash");
+	assert.equal(chooseMergeMethod({ squashMergeAllowed: null, rebaseMergeAllowed: true, mergeCommitAllowed: true }), "rebase");
+	assert.equal(chooseMergeMethod({ squashMergeAllowed: false, rebaseMergeAllowed: false, mergeCommitAllowed: true }), "merge");
+	assert.equal(chooseMergeMethod({}, "merge"), "merge");
+	assert.throws(() => chooseMergeMethod({ squashMergeAllowed: false, rebaseMergeAllowed: false, mergeCommitAllowed: false }), /none of/);
+});
+
+function scripted(t: TestContext, script: Record<string, { stdout?: string; stderr?: string; fail?: boolean }>): { run: Run; calls: Array<{ command: string; args: string[] }> } {
+	const calls: Array<{ command: string; args: string[] }> = [];
+	return {
+		calls,
+		run: async (command, args) => {
+			calls.push({ command, args });
+			const key = [command, ...args].join(" ");
+			for (const [pattern, response] of Object.entries(script)) {
+				if (key.startsWith(pattern)) {
+					if (response.fail) {
+						const error = new Error(response.stderr ?? "failed") as Error & { stdout: string; stderr: string };
+						error.stdout = response.stdout ?? "";
+						error.stderr = response.stderr ?? "";
+						throw error;
+					}
+					return { stdout: response.stdout ?? "", stderr: response.stderr ?? "" };
+				}
+			}
+			throw new Error(`Unexpected command: ${key}`);
+		},
+	};
+}
+
+test("createPr pushes, does not duplicate an existing PR, and returns the new URL", async (t) => {
+	const created = scripted(t, {
+		"git -C /repo rev-parse --show-toplevel": { stdout: "/repo\n" },
+		"git -C /repo rev-parse --abbrev-ref HEAD": { stdout: "topic\n" },
+		"gh repo view --json defaultBranchRef": { stdout: JSON.stringify({ defaultBranchRef: { name: "main" } }) },
+		"git -C /repo status --porcelain": { stdout: "" },
+		"git -C /repo rev-parse --abbrev-ref --symbolic-full-name @{upstream}": { fail: true, stderr: "no upstream" },
+		"git -C /repo remote": { stdout: "origin\n" },
+		"git -C /repo push -u origin topic": { stdout: "ok" },
+		"gh pr list --head topic --state open": { stdout: "[]" },
+		"gh pr create --fill": { stdout: "https://github.com/o/r/pull/5\n" },
+	});
+	const result = await createPr("/repo", created.run);
+	assert.equal(result.url, "https://github.com/o/r/pull/5");
+	const existing = scripted(t, {
+		"git -C /repo rev-parse --show-toplevel": { stdout: "/repo\n" },
+		"git -C /repo rev-parse --abbrev-ref HEAD": { stdout: "topic\n" },
+		"gh repo view --json defaultBranchRef": { stdout: JSON.stringify({ defaultBranchRef: { name: "main" } }) },
+		"git -C /repo status --porcelain": { stdout: "" },
+		"git -C /repo rev-parse --abbrev-ref --symbolic-full-name @{upstream}": { stdout: "origin/topic\n" },
+		"git -C /repo push": { stdout: "ok" },
+		"gh pr list --head topic --state open": { stdout: JSON.stringify([{ number: 5, title: "x", state: "OPEN", isDraft: false, url: "https://github.com/o/r/pull/5", headRefName: "topic" }]) },
+	});
+	const result2 = await createPr("/repo", existing.run);
+	assert.equal(result2.alreadyExists?.number, 5);
+	assert.ok(!existing.calls.some((c) => c.args[0] === "pr" && c.args[1] === "create"));
+	// dirty tree is refused before pushing
+	const dirty = scripted(t, {
+		"git -C /repo rev-parse --show-toplevel": { stdout: "/repo\n" },
+		"git -C /repo rev-parse --abbrev-ref HEAD": { stdout: "topic\n" },
+		"gh repo view --json defaultBranchRef": { stdout: JSON.stringify({ defaultBranchRef: { name: "main" } }) },
+		"git -C /repo status --porcelain": { stdout: "M file.ts\n" },
+	});
+	await assert.rejects(() => createPr("/repo", dirty.run), /Working tree is dirty/);
+});
+
+test("mergePr auto-detects rebase for repos without squash/merge, refuses drafts", async (t) => {
+	const merged = scripted(t, {
+		"git -C /repo rev-parse --show-toplevel": { stdout: "/repo\n" },
+		"gh pr view": { stdout: JSON.stringify({ number: 9, title: "x", state: "OPEN", isDraft: false, url: "u", headRefName: "topic" }) },
+		"gh repo view --json squashMergeAllowed,rebaseMergeAllowed,mergeCommitAllowed": { stdout: JSON.stringify({ squashMergeAllowed: false, rebaseMergeAllowed: true, mergeCommitAllowed: false }) },
+		"gh pr merge 9 --rebase": { stdout: "merged" },
+	});
+	const result = await mergePr("/repo", merged.run, { auto: false, deleteBranch: false });
+	assert.equal(result.method, "rebase");
+	assert.ok(merged.calls.some((c) => c.args[0] === "pr" && c.args[1] === "merge" && c.args.includes("--rebase")));
+	const draft = scripted(t, {
+		"git -C /repo rev-parse --show-toplevel": { stdout: "/repo\n" },
+		"gh pr view": { stdout: JSON.stringify({ number: 9, title: "x", state: "OPEN", isDraft: true, url: "u", headRefName: "topic" }) },
+	});
+	await assert.rejects(() => mergePr("/repo", draft.run, { auto: false, deleteBranch: false }), /draft/);
+});
+
+test("setDraft converts to draft and back via gh pr ready", async (t) => {
+	const toDraft = scripted(t, {
+		"git -C /repo rev-parse --show-toplevel": { stdout: "/repo\n" },
+		"gh pr view": { stdout: JSON.stringify({ number: 4, title: "x", state: "OPEN", isDraft: false, url: "u", headRefName: "topic" }) },
+		"gh pr ready 4 --undo": { stdout: "Pull request is marked as draft" },
+	});
+	await setDraft("/repo", toDraft.run, undefined, true);
+	assert.ok(toDraft.calls.some((c) => c.args[0] === "pr" && c.args[1] === "ready" && c.args.includes("--undo")));
+	const toReady = scripted(t, {
+		"git -C /repo rev-parse --show-toplevel": { stdout: "/repo\n" },
+		"gh pr view": { stdout: JSON.stringify({ number: 4, title: "x", state: "OPEN", isDraft: true, url: "u", headRefName: "topic" }) },
+		"gh pr ready 4": { stdout: "Pull request is marked as ready" },
+	});
+	await setDraft("/repo", toReady.run, undefined, false);
+	assert.ok(toReady.calls.some((c) => c.args[0] === "pr" && c.args[1] === "ready" && !c.args.includes("--undo")));
+});
+
+test("rebaseOnDefault rebases cleanly, reports up-to-date, refuses a dirty tree, and surfaces conflicts", async (t) => {
+	const gitDir = tempDir(t);
+	const onto = "origin/main";
+	const clean = scripted(t, {
+		"git -C /repo rev-parse --show-toplevel": { stdout: "/repo\n" },
+		"git -C /repo rev-parse --abbrev-ref HEAD": { stdout: "topic\n" },
+		"git -C /repo rev-parse --absolute-git-dir": { stdout: `${gitDir}\n` },
+		"gh repo view --json defaultBranchRef": { stdout: JSON.stringify({ defaultBranchRef: { name: "main" } }) },
+		"git -C /repo status --porcelain": { stdout: "" },
+		"git -C /repo fetch origin main": { stdout: "" },
+		"git -C /repo rebase origin/main": { stdout: `Successfully rebased and updated refs/heads/topic.\n` },
+	});
+	assert.equal((await rebaseOnDefault("/repo", clean.run)).status, "rebased");
+	const upToDate = scripted(t, {
+		"git -C /repo rev-parse --show-toplevel": { stdout: "/repo\n" },
+		"git -C /repo rev-parse --abbrev-ref HEAD": { stdout: "topic\n" },
+		"git -C /repo rev-parse --absolute-git-dir": { stdout: `${gitDir}\n` },
+		"gh repo view --json defaultBranchRef": { stdout: JSON.stringify({ defaultBranchRef: { name: "main" } }) },
+		"git -C /repo status --porcelain": { stdout: "" },
+		"git -C /repo fetch origin main": { stdout: "" },
+		"git -C /repo rebase origin/main": { stdout: "Current branch topic is up to date.\n" },
+	});
+	assert.equal((await rebaseOnDefault("/repo", upToDate.run)).status, "up-to-date");
+	const dirty = scripted(t, {
+		"git -C /repo rev-parse --show-toplevel": { stdout: "/repo\n" },
+		"git -C /repo rev-parse --abbrev-ref HEAD": { stdout: "topic\n" },
+		"git -C /repo rev-parse --absolute-git-dir": { stdout: `${gitDir}\n` },
+		"gh repo view --json defaultBranchRef": { stdout: JSON.stringify({ defaultBranchRef: { name: "main" } }) },
+		"git -C /repo status --porcelain": { stdout: "M a.ts\n" },
+	});
+	await assert.rejects(() => rebaseOnDefault("/repo", dirty.run), /Working tree is dirty/);
+	const conflicted = scripted(t, {
+		"git -C /repo rev-parse --show-toplevel": { stdout: "/repo\n" },
+		"git -C /repo rev-parse --abbrev-ref HEAD": { stdout: "topic\n" },
+		"git -C /repo rev-parse --absolute-git-dir": { stdout: `${gitDir}\n` },
+		"gh repo view --json defaultBranchRef": { stdout: JSON.stringify({ defaultBranchRef: { name: "main" } }) },
+		"git -C /repo status --porcelain": { stdout: "" },
+		"git -C /repo fetch origin main": { stdout: "" },
+		"git -C /repo rebase origin/main": { fail: true, stderr: "CONFLICT (content): Merge conflict in a.ts" },
+		"git -C /repo diff --name-only --diff-filter=U": { stdout: "a.ts\nb.ts\n" },
+		"git -C /repo log --oneline origin/main..HEAD": { stdout: "abc123 commit\n" },
+	});
+	const outcome = await rebaseOnDefault("/repo", conflicted.run);
+	assert.equal(outcome.status, "conflicts");
+	assert.deepEqual(outcome.conflicts, ["a.ts", "b.ts"]);
 });
