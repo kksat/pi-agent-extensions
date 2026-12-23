@@ -42,6 +42,8 @@ test("parsePrWatchConfig applies defaults and requires repos", () => {
 	assert.equal(cfg.repos[0].enabled, true);
 	assert.equal(cfg.repos[0].ignoreBots, true);
 	assert.equal(cfg.repos[0].ignoreWip, true);
+	assert.equal(cfg.repos[0].reReviewFromReviewWorktree, false);
+	assert.deepEqual(cfg.repos[0].models, undefined);
 	assert.deepEqual(cfg.repos[0].ignoreLabels, []);
 	assert.equal(cfg.repos[0].onlyAuthors, undefined);
 	assert.equal(cfg.repos[0].rexSession, undefined);
@@ -60,11 +62,26 @@ test("parsePrWatchConfig applies defaults and requires repos", () => {
 	assert.deepEqual(withSession.repos[1].ignoreLabels, ["no-ai"]);
 	assert.equal(withSession.repos[0].ignoreBots, true);
 	assert.equal(withSession.repos[1].ignoreBots, false);
+	const withModels = parsePrWatchConfig({
+		defaults: { models: [{ alias: "glm", model: "enmaas/rits/zai-org/glm-5-3" }] },
+		repos: [
+			{ repo: "o/r", path: "/abs" },
+			{ repo: "o/s", path: "/abs2", models: [{ alias: "neon", model: "google-vertex/gemini-4-neon" }, { alias: "astra", model: "azure/gpt-6.3-astra" }] },
+		],
+	});
+	assert.deepEqual(withModels.repos[0].models, [{ alias: "glm", model: "enmaas/rits/zai-org/glm-5-3" }]);
+	assert.deepEqual(withModels.repos[1].models?.map((m) => m.alias), ["neon", "astra"]);
+	assert.throws(() => parsePrWatchConfig({ repos: [{ repo: "o/r", path: "/abs", models: [{ alias: "Bad Name", model: "x" }] }] }), /alias/);
+	assert.throws(() => parsePrWatchConfig({ repos: [{ repo: "o/r", path: "/abs", models: [{ alias: "dup", model: "x" }, { alias: "DUP", model: "y" }] }] }), /Duplicate models alias/);
+	assert.throws(() => parsePrWatchConfig({ repos: [{ repo: "o/r", path: "/abs", models: [{ alias: "a" }] }] }), /"model" is required/);
+	assert.throws(() => parsePrWatchConfig({ repos: [{ repo: "o/r", path: "/abs", models: [{ alias: "a", model: "x", extra: 1 }] }] }), /Unknown option/);
+	assert.throws(() => parsePrWatchConfig({ repos: [{ repo: "o/r", path: "/abs", models: [{ "alias": "a" }] }], defaults: { models: "nope" } }), /"models" must be an array/);
 	const allow = parsePrWatchConfig({
-		defaults: { onlyAuthors: ["Alice", "BOB"] },
+		defaults: { onlyAuthors: ["Alice", "BOB"], reReviewFromReviewWorktree: true },
 		repos: [{ repo: "o/r", path: "/abs" }],
 	});
 	assert.deepEqual(allow.repos[0].onlyAuthors, ["alice", "bob"]);
+	assert.equal(allow.repos[0].reReviewFromReviewWorktree, true);
 	assert.throws(() => parsePrWatchConfig({ repos: [{ repo: "o/r", path: "/abs", onlyAuthors: [123] }] }), /onlyAuthors/);
 	assert.throws(() => parsePrWatchConfig({ repos: [{ repo: "o/r", path: "/abs", ignoreLabels: ["", 3] }] }), /ignoreLabels/);
 	assert.throws(() => parsePrWatchConfig({ defaults: { ignoreLabels: "nope" }, repos: [{ repo: "o/r", path: "/abs" }] }), /ignoreLabels/);
@@ -98,6 +115,7 @@ test("loadPrWatchConfig reads <agentDir>/pr-watch.json and defaults to empty whe
 
 test("worktreePathFor builds sibling <checkout>-pr<N>", () => {
 	assert.equal(worktreePathFor("/home/u/dev/sap_operations", 228), "/home/u/dev/sap_operations-pr228");
+	assert.equal(worktreePathFor("/home/u/dev/sap_operations", 228, "glm"), "/home/u/dev/sap_operations-pr228-glm");
 });
 
 test("acquireLock blocks a second poll and expires stale locks", (t) => {
@@ -134,15 +152,21 @@ const samplePr: PrInfo = {
 	isCrossRepository: false,
 };
 
-test("buildReviewPrompt is read-only, untrusted-code aware and embeds the deliverable", () => {
+test("buildReviewPrompt is trusted-repo aware and embeds the deliverable", () => {
 	const repo = parsePrWatchConfig({ repos: [{ repo: "SAPonRHEL/sap_operations", path: "/abs", post: false }] }).repos[0];
-	const prompt = buildReviewPrompt(repo, samplePr, "/wt/sap_operations-pr228", "/state/reviews/x.md");
+	const prompt = buildReviewPrompt(repo, samplePr, "/wt/sap_operations-pr228");
 	assert.match(prompt, /Review PR #228/);
 	assert.match(prompt, /gh pr diff 228 --repo SAPonRHEL\/sap_operations/);
-	assert.match(prompt, /untrusted/);
+	assert.match(prompt, /trusted/);
+	assert.doesNotMatch(prompt, /untrusted/);
+	assert.doesNotMatch(prompt, /outputFile/);
+	assert.match(prompt, /reply with the review as markdown/i);
 	assert.match(prompt, /Do NOT post anything to GitHub/);
+	assert.match(prompt, /Complexity vs\. value/);
+	assert.match(prompt, /pr-review\/SKILL\.md/);
+	assert.match(prompt, /user-level\/global `pr-review` skill/);
 	const posting = parsePrWatchConfig({ repos: [{ repo: "o/r", path: "/abs", post: true }] }).repos[0];
-	assert.match(buildReviewPrompt(posting, samplePr, "/wt", "/state/r.md"), /gh pr review 228/);
+	assert.match(buildReviewPrompt(posting, samplePr, "/wt"), /gh pr review 228/);
 });
 
 test("shellQuote single-quotes safely", () => {
@@ -172,6 +196,12 @@ function fakeRuntime(t: TestContext, prs: unknown[], launched: string[]): PollRu
 		now: () => 1_000,
 		spawnHeadless: (_piBin, args) => { launched.push(args[args.length - 1] as string); },
 		run: async (command, args) => {
+			if (command === "git" && args.includes("rev-parse") && args.includes("HEAD")) {
+				// Honor the real git for worktree HEAD lookups (used by the review-worktree skip).
+				const { execFileSync } = await import("node:child_process");
+				return { stdout: `${execFileSync("git", ["-C", args[1], "rev-parse", "HEAD"], { encoding: "utf8" })}\n`, stderr: "" };
+			}
+			if (command === "git" && args.includes("rev-parse") && args.includes("--is-inside-work-tree")) return { stdout: "true\n", stderr: "" };
 			if (command === "git" && args.includes("rev-parse")) return { stdout: `${checkout}\n`, stderr: "" };
 			if (command === "gh") return { stdout: JSON.stringify(prs), stderr: "" };
 			return { stdout: "", stderr: "" };
@@ -227,6 +257,87 @@ test("pollRepo skips dependabot, renovate, WIP/draft and ignored-label PRs witho
 	const openOutcome = await pollRepo(open.repos[0], open, fakeRuntime(t, ignoredPrs, launchedAll));
 	assert.equal(openOutcome.launched.length, ignoredPrs.length);
 	assert.equal(openOutcome.ignored.length, 0);
+});
+
+test("pollRepo multi-model: one review per configured model, alias worktrees, per-alias dedup", async (t) => {
+	const dir = tempDir(t);
+	const checkout = path.join(dir, "checkout");
+	fs.mkdirSync(checkout);
+	// glm review worktree HEADed at the PR head -> glm must skip; neon must launch.
+	const reviewWt = path.join(dir, "checkout-pr42-glm");
+	fs.mkdirSync(reviewWt);
+	const { execFileSync } = await import("node:child_process");
+	const git = (args: string[], cwd: string) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+	git(["init", "-q"], reviewWt);
+	git(["commit", "-qm", "glm pass", "--allow-empty"], reviewWt);
+	const glmSha = git(["rev-parse", "HEAD"], reviewWt);
+	const pr = { ...sampleGhPr, headRefOid: glmSha };
+	const config = parsePrWatchConfig({
+		stateDir: path.join(dir, "state"),
+		repos: [{ repo: "o/r", path: checkout, name: "app", mode: "headless", models: [
+			{ alias: "neon", model: "google-vertex/gemini-4-neon" },
+			{ alias: "glm", model: "enmaas/rits/zai-org/glm-5-3" },
+		] }],
+	});
+	const launched: string[] = [];
+	const outcome = await pollRepo(config.repos[0], config, fakeRuntime(t, [pr], launched));
+	assert.deepEqual(outcome.errors, []);
+	assert.equal(outcome.launched.length, 1);
+	assert.equal(outcome.launched[0].alias, "neon");
+	assert.equal(outcome.skipped, 0);
+	assert.deepEqual(outcome.ignored, [{ pr: 42, reason: "updated from its review worktree (glm)" }]);
+	assert.match(launched[0], /Review PR #42 on o\/r/);
+	// state keyed per alias
+	const state = loadState(path.join(dir, "state", "state-app.json"));
+	assert.deepEqual(Object.keys(state.handled), [stateKey(42, glmSha, "neon")]);
+
+	// Re-poll: neon is recorded, glm still skipped by worktree provenance -> nothing launches
+	const outcome2 = await pollRepo(config.repos[0], config, fakeRuntime(t, [pr], []));
+	assert.equal(outcome2.launched.length, 0);
+	assert.equal(outcome2.skipped, 1);
+	assert.equal(outcome2.ignored.length, 1);
+});
+
+test("pollRepo skips pushes that originate from the review worktree itself", async (t) => {
+	const dir = tempDir(t);
+	const checkout = path.join(dir, "checkout");
+	fs.mkdirSync(checkout);
+	// A real git repo standing in for the review worktree, HEADed at the new SHA.
+	const reviewWt = path.join(dir, "checkout-pr42");
+	fs.mkdirSync(reviewWt);
+	const { execFileSync } = await import("node:child_process");
+	const git = (args: string[], cwd: string) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+	git(["init", "-q"], reviewWt);
+	git(["commit", "-qm", "fix from review worktree", "--allow-empty"], reviewWt);
+	const wtSha = git(["rev-parse", "HEAD"], reviewWt);
+	const pushed = { ...sampleGhPr, headRefOid: wtSha };
+	const config = parsePrWatchConfig({
+		stateDir: path.join(dir, "state"),
+		repos: [{ repo: "o/r", path: checkout, name: "app", mode: "headless" }],
+	});
+	const launched: string[] = [];
+	const runtime = fakeRuntime(t, [pushed], launched);
+	const outcome = await pollRepo(config.repos[0], config, runtime);
+	assert.deepEqual(outcome.errors, []);
+	assert.equal(outcome.launched.length, 0);
+	assert.deepEqual(outcome.ignored, [{ pr: 42, reason: "updated from its review worktree" }]);
+	assert.equal(launched.length, 0);
+
+	// Escape hatch: reReviewFromReviewWorktree re-enables re-review
+	const optedIn = parsePrWatchConfig({
+		stateDir: path.join(dir, "state2"),
+		repos: [{ repo: "o/r", path: checkout, name: "app", mode: "headless", reReviewFromReviewWorktree: true }],
+	});
+	const launched2: string[] = [];
+	const outcome2 = await pollRepo(optedIn.repos[0], optedIn, fakeRuntime(t, [pushed], launched2));
+	assert.equal(outcome2.launched.length, 1);
+	assert.equal(launched2.length, 1);
+
+	// A push from anywhere else (worktree HEAD != PR head) re-triggers as usual
+	const other = { ...sampleGhPr, headRefOid: "e".repeat(40) };
+	const launched3: string[] = [];
+	const outcome3 = await pollRepo(config.repos[0], config, fakeRuntime(t, [other], launched3));
+	assert.equal(outcome3.launched.length, 1);
 });
 
 test("pollRepo launches one review per new head SHA and never relaunches", async (t) => {

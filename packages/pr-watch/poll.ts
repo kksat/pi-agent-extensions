@@ -8,16 +8,14 @@ import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { IGNORED_BOT_LOGINS, slug, worktreePathFor, type PrWatchConfig, type RepoConfig } from "./config.ts";
+import { IGNORED_BOT_LOGINS, slug, worktreePathFor, reviewTargets, type PrWatchConfig, type RepoConfig, type ReviewTarget } from "./config.ts";
 import {
 	acquireLock,
 	loadState,
-	reviewFile,
 	saveState,
 	stateFile,
 	stateKey,
 	logsDir,
-	reviewsDir,
 	type HandledEntry,
 } from "./state.ts";
 import { buildReviewPrompt, shellQuote, type PrInfo } from "./prompt.ts";
@@ -65,7 +63,7 @@ export async function defaultRuntime(): Promise<PollRuntime> {
 }
 
 export interface PollOutcome {
-	launched: Array<{ pr: number; sha: string; where: string }>;
+	launched: Array<{ pr: number; sha: string; where: string; alias?: string; model?: string }>;
 	/** PRs intentionally skipped by the ignore rules (bots, WIP/draft, ignored labels). Nothing is recorded for them, so they are picked up once un-ignored. */
 	ignored: Array<{ pr: number; reason: string }>;
 	skipped: number;
@@ -80,6 +78,20 @@ export function isIgnoredBotAuthor(login: string): boolean {
 
 const WIP_TITLE_RE = /(?:^|[\[(])\s*wip(?:\s*[\])]|\s*[:\-–—]|\s*$)/i;
 export const isWipTitle = (title: string): boolean => WIP_TITLE_RE.test(title);
+
+/**
+ * Pushes made from the pr-watch-created review worktree itself must not re-trigger a review —
+ * otherwise iterating on review findings from that checkout loops: every fix commit
+ * opens a fresh review. The worktree's HEAD is never moved by pr-watch, so a head SHA
+ * equal to the worktree's HEAD means the update originated there.
+ */
+export async function isPushFromReviewWorktree(repo: RepoConfig, pr: PrInfo, run: Run, alias?: string): Promise<boolean> {
+	if (repo.reReviewFromReviewWorktree) return false;
+	const worktreePath = worktreePathFor(repo.path, pr.number, alias);
+	if (!fs.existsSync(worktreePath)) return false;
+	const head = await run("git", ["-C", worktreePath, "rev-parse", "HEAD"]).then((r) => r.stdout.trim(), () => "");
+	return head.length > 0 && head === pr.headRefOid;
+}
 
 /** Why this PR must not be reviewed right now, or undefined. */
 export function prIgnoreReason(repo: RepoConfig, pr: PrInfo): string | undefined {
@@ -125,8 +137,8 @@ async function listOpenPrs(repo: RepoConfig, run: Run): Promise<PrInfo[]> {
 	}).filter((pr) => pr.number > 0 && pr.headRefOid.length > 0);
 }
 
-async function ensureReviewWorktree(repo: RepoConfig, pr: PrInfo, run: Run): Promise<string> {
-	const worktreePath = worktreePathFor(repo.path, pr.number);
+async function ensureReviewWorktree(repo: RepoConfig, pr: PrInfo, run: Run, alias?: string): Promise<string> {
+	const worktreePath = worktreePathFor(repo.path, pr.number, alias);
 	// The PR ref is fetched regardless, so a reused checkout still gets a fresh refs/pr-watch/pr<N>.
 	await run("git", ["-C", repo.path, "fetch", "--no-tags", "origin", `+refs/pull/${pr.number}/head:refs/pr-watch/pr${pr.number}`]);
 	if (fs.existsSync(worktreePath)) {
@@ -153,9 +165,9 @@ function normalizeSessions(parsed: unknown): Array<{ session_id?: string; label?
  * otherwise reuse-or-create a dedicated `pi-pr-watch-<name>` session so review
  * tabs never land in an arbitrary "current" session.
  */
-async function spawnRex(repo: RepoConfig, pr: PrInfo, worktreePath: string, prompt: string, run: Run, env: NodeJS.ProcessEnv): Promise<string> {
-	const label = `wt:pr${pr.number}`;
-	const piArgs = ["pi", "--model", repo.model, "--name", label, prompt];
+async function spawnRex(repo: RepoConfig, pr: PrInfo, worktreePath: string, prompt: string, run: Run, env: NodeJS.ProcessEnv, model: string, alias?: string): Promise<string> {
+	const label = `wt:pr${pr.number}${alias ? `-${alias}` : ""}`;
+	const piArgs = ["pi", "--model", model, "--name", label, prompt];
 	const target = repo.rexSession ?? env.REX_SESSION;
 	let base: string[];
 	if (target) {
@@ -182,9 +194,9 @@ async function spawnRex(repo: RepoConfig, pr: PrInfo, worktreePath: string, prom
 	}
 }
 
-async function spawnTmux(repo: RepoConfig, pr: PrInfo, worktreePath: string, prompt: string, run: Run, env: NodeJS.ProcessEnv): Promise<string> {
-	const label = `pr${pr.number}`;
-	const command = ["pi", "--model", repo.model, "--name", `wt:${pr.number}`, prompt].map(shellQuote).join(" ");
+async function spawnTmux(repo: RepoConfig, pr: PrInfo, worktreePath: string, prompt: string, run: Run, env: NodeJS.ProcessEnv, model: string, alias?: string): Promise<string> {
+	const label = `pr${pr.number}${alias ? `-${alias}` : ""}`;
+	const command = ["pi", "--model", model, "--name", `wt:${pr.number}${alias ? `-${alias}` : ""}`, prompt].map(shellQuote).join(" ");
 	if (env.TMUX) {
 		const { stdout } = await run("tmux", ["new-window", "-P", "-F", "#{window_id}", "-n", label, "-c", worktreePath, command]);
 		return `tmux window ${stdout.trim() || label}`;
@@ -199,9 +211,9 @@ async function spawnTmux(repo: RepoConfig, pr: PrInfo, worktreePath: string, pro
 	return `detached tmux session pi-pr-watch-${slug(repo.name)}`;
 }
 
-function spawnHeadlessMode(runtime: PollRuntime, repo: RepoConfig, pr: PrInfo, worktreePath: string, prompt: string, logFilePath: string): string {
+function spawnHeadlessMode(runtime: PollRuntime, repo: RepoConfig, pr: PrInfo, worktreePath: string, prompt: string, logFilePath: string, model: string): string {
 	if (!runtime.piBin) throw new Error("`pi` not found on PATH; cannot launch headless review (or set PI_BIN).");
-	runtime.spawnHeadless(runtime.piBin, ["-p", "--no-session", "--model", repo.model, prompt], {
+	runtime.spawnHeadless(runtime.piBin, ["-p", "--no-session", "--model", model, prompt], {
 		cwd: worktreePath,
 		logFile: logFilePath,
 		env: { ...runtime.env, PI_PR_WATCH: "1" },
@@ -229,29 +241,37 @@ export async function pollRepo(repo: RepoConfig, config: PrWatchConfig, runtime:
 
 		const prs = await listOpenPrs(repo, runtime.run);
 		fs.mkdirSync(logsDir(config.stateDir), { recursive: true });
-		fs.mkdirSync(reviewsDir(config.stateDir), { recursive: true });
 		for (const pr of prs) {
 			const ignoreReason = prIgnoreReason(repo, pr);
 			if (ignoreReason) {
 				outcome.ignored.push({ pr: pr.number, reason: ignoreReason });
 				continue;
 			}
-			const key = stateKey(pr.number, pr.headRefOid);
-			if (state.handled[key]) {
-				outcome.skipped++;
-				continue;
-			}
-			try {
-				const where = await launchReview(repo, pr, config, runtime);
-				const entry: HandledEntry = {
-					pr: pr.number, sha: pr.headRefOid, at: runtime.now(),
-					mode: repo.mode, worktree: worktreePathFor(repo.path, pr.number), url: pr.url, title: pr.title,
-				};
-				state.handled[key] = entry;
-				saveState(statePath, state); // Progressive: survive a later failure.
-				outcome.launched.push({ pr: pr.number, sha: pr.headRefOid.slice(0, 9), where });
-			} catch (error) {
-				outcome.errors.push(`PR #${pr.number}: ${(error as Error).message}`);
+			for (const target of reviewTargets(repo)) {
+				if (await isPushFromReviewWorktree(repo, pr, runtime.run, target.alias)) {
+					outcome.ignored.push({ pr: pr.number, reason: `updated from its review worktree${target.alias ? ` (${target.alias})` : ""}` });
+					continue;
+				}
+				const key = stateKey(pr.number, pr.headRefOid, target.alias);
+				if (state.handled[key]) {
+					outcome.skipped++;
+					continue;
+				}
+				try {
+					const worktreePath = await ensureReviewWorktree(repo, pr, runtime.run, target.alias);
+					const where = await launchReview(repo, pr, config, runtime, target, worktreePath);
+					const entry: HandledEntry = {
+						pr: pr.number, sha: pr.headRefOid, at: runtime.now(),
+						mode: repo.mode, worktree: worktreePath, url: pr.url, title: pr.title,
+						alias: target.alias, model: target.model,
+					};
+					state.handled[key] = entry;
+					saveState(statePath, state); // Progressive: survive a later failure.
+					outcome.launched.push({ pr: pr.number, sha: pr.headRefOid.slice(0, 9), where, alias: target.alias, model: target.model });
+				} catch (error) {
+					const tag = target.alias ? ` (${target.alias})` : "";
+					outcome.errors.push(`PR #${pr.number}${tag}: ${(error as Error).message}`);
+				}
 			}
 		}
 		state.lastPoll = outcome.errors.length === 0
@@ -269,13 +289,12 @@ export async function pollRepo(repo: RepoConfig, config: PrWatchConfig, runtime:
 	return outcome;
 }
 
-async function launchReview(repo: RepoConfig, pr: PrInfo, config: PrWatchConfig, runtime: PollRuntime): Promise<string> {
-	const worktreePath = await ensureReviewWorktree(repo, pr, runtime.run);
-	const outputFile = reviewFile(config.stateDir, repo.name, pr.number, pr.headRefOid);
-	const prompt = buildReviewPrompt(repo, pr, worktreePath, outputFile);
+async function launchReview(repo: RepoConfig, pr: PrInfo, config: PrWatchConfig, runtime: PollRuntime, target: ReviewTarget, worktreePath: string): Promise<string> {
+	const prompt = buildReviewPrompt(repo, pr, worktreePath);
+	const suffix = target.alias ? `-${target.alias}` : "";
 	switch (repo.mode) {
-		case "rex": return spawnRex(repo, pr, worktreePath, prompt, runtime.run, runtime.env);
-		case "tmux": return spawnTmux(repo, pr, worktreePath, prompt, runtime.run, runtime.env);
-		case "headless": return spawnHeadlessMode(runtime, repo, pr, worktreePath, prompt, path.join(logsDir(config.stateDir), `${slug(repo.name)}-pr${pr.number}.log`));
+		case "rex": return spawnRex(repo, pr, worktreePath, prompt, runtime.run, runtime.env, target.model, target.alias);
+		case "tmux": return spawnTmux(repo, pr, worktreePath, prompt, runtime.run, runtime.env, target.model, target.alias);
+		case "headless": return spawnHeadlessMode(runtime, repo, pr, worktreePath, prompt, path.join(logsDir(config.stateDir), `${slug(repo.name)}-pr${pr.number}${suffix}.log`), target.model);
 	}
 }

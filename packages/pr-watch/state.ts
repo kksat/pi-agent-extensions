@@ -16,6 +16,9 @@ export interface HandledEntry {
 	worktree: string;
 	url: string;
 	title: string;
+	/** Reviewer alias when the repo uses `models`; undefined for the bare `model` target. */
+	alias?: string;
+	model?: string;
 }
 
 export interface StateData {
@@ -25,7 +28,7 @@ export interface StateData {
 	handled: Record<string, HandledEntry>;
 }
 
-export const stateKey = (pr: number, sha: string): string => `${pr}@${sha}`;
+export const stateKey = (pr: number, sha: string, alias?: string): string => (alias ? `${pr}@${sha}@${alias}` : `${pr}@${sha}`);
 
 const MAX_HANDLED = 500;
 const LOCK_STALE_MS = 60 * 60 * 1000;
@@ -38,16 +41,8 @@ export function lockFile(stateDir: string, name: string): string {
 	return path.join(stateDir, `poll-${slug(name)}.lock`);
 }
 
-export function reviewsDir(stateDir: string): string {
-	return path.join(stateDir, "reviews");
-}
-
 export function logsDir(stateDir: string): string {
 	return path.join(stateDir, "logs");
-}
-
-export function reviewFile(stateDir: string, name: string, pr: number, sha: string): string {
-	return path.join(reviewsDir(stateDir), `${slug(name)}-pr${pr}-${sha.slice(0, 9)}.md`);
 }
 
 export function logFile(stateDir: string, name: string, pr: number): string {

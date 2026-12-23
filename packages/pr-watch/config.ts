@@ -18,13 +18,18 @@ SPDX-FileCopyrightText: 2026 Kirill Satarin (@kksat)
  *       "interval": "10min",                             // systemd time span, per-repo override
  *       "model": "google-vertex/gemini-4-neon",          // pi --model pattern
  *       "mode": "rex",                                   // rex | tmux | headless
- *       "post": false,                                   // publish the review via `gh pr review`
+ *       "post": false,                                   // publish the review via `gh pr review` (default: reply only)
  *       "enabled": true,
  *       "rexSession": "session:01…",                     // optional Rex session for review tabs
  *       "ignoreBots": true,                              // skip dependabot/renovate PRs
  *       "ignoreWip": true,                               // skip draft and WIP-titled PRs
  *       "ignoreLabels": ["skip-review", "no-ai"],        // skip PRs carrying any of these labels
- *       "onlyAuthors": ["kksat"]                         // review only PRs by these users (absent/empty = everyone)
+ *       "onlyAuthors": ["kksat"],                        // review only PRs by these users (absent/empty = everyone)
+ *       "reReviewFromReviewWorktree": false,              // pushes made from the review worktree itself do NOT re-trigger a review (default); set true to re-review those too
+ *       "models": [                                       // optional; overrides "model" when non-empty
+ *         { "alias": "neon", "model": "google-vertex/gemini-4-neon" },
+ *         { "alias": "glm",  "model": "enmaas/rits/zai-org/glm-5-3" }
+ *       ]                                                  // each target gets its own worktree pr<N>-<alias>
  *     }
  *   ]
  * }
@@ -43,6 +48,18 @@ export const IGNORED_BOT_LOGINS = new Set(["dependabot", "renovate"]);
 
 export const DEFAULT_IGNORE_BOTS = true;
 export const DEFAULT_IGNORE_WIP = true;
+
+export interface ReviewModel {
+	/** Short name used as the worktree/tab/log suffix: pr<N>-<alias>. */
+	alias: string;
+	/** pi --model pattern for this reviewer. */
+	model: string;
+}
+/** One review target: a bare `model` is supported for backwards compatibility (no suffix). */
+export interface ReviewTarget {
+	alias?: string;
+	model: string;
+}
 
 export interface RepoConfig {
 	/** Stable identifier: used for unit names, state files and worktree paths. */
@@ -70,7 +87,13 @@ export interface RepoConfig {
 	ignoreLabels: string[];
 	/** When non-empty, review only PRs authored by these GitHub logins (case-insensitive). Absent/empty = review everyone. */
 	onlyAuthors?: string[];
+	/** Pushes made from the review worktree itself do NOT re-trigger a review unless this is true (default false). */
+	reReviewFromReviewWorktree: boolean;
+	/** When non-empty, each entry launches its own review in pr<N>-<alias>. Overrides `model`. */
+	models?: ReviewModel[];
 }
+
+export const DEFAULT_RE_REVIEW_FROM_REVIEW_WORKTREE = false;
 
 export interface PrWatchConfig {
 	/** stateDir holds state files, locks, logs and review markdown. */
@@ -123,6 +146,25 @@ function readBoolean(config: Record<string, unknown>, field: string, file: strin
 	return value;
 }
 
+function readReviewModels(config: Record<string, unknown>, field: string, file: string): ReviewModel[] | undefined {
+	const value = config[field];
+	if (value === undefined) return undefined;
+	if (!Array.isArray(value)) throw new Error(`"${field}" must be an array of { "alias", "model" } objects in ${file}.`);
+	const seen = new Set<string>();
+	return value.map((entry, index) => {
+		const itemFile = `${field}[${index}]`;
+		if (!isObject(entry)) throw new Error(`"${itemFile}" must be an object in ${file}.`);
+		for (const key of Object.keys(entry)) {
+			if (key !== "alias" && key !== "model") throw new Error(`Unknown option "${itemFile}.${key}" in ${file}.`);
+		}
+		const alias = readString(entry, "alias", itemFile, { required: true })!;
+		if (!isValidName(alias)) throw new Error(`"${itemFile}.alias" must match ${NAME_RE}; got ${JSON.stringify(alias)}.`);
+		if (seen.has(alias.toLowerCase())) throw new Error(`Duplicate models alias "${alias}" in ${file}.`);
+		seen.add(alias.toLowerCase());
+		return { alias, model: readString(entry, "model", itemFile, { required: true })! };
+	});
+}
+
 function readStringArray(config: Record<string, unknown>, field: string, file: string): string[] | undefined {
 	const value = config[field];
 	if (value === undefined) return undefined;
@@ -168,7 +210,7 @@ export function parsePrWatchConfig(value: unknown, stateDirFallback: string = de
 	const defaultsFile = "defaults";
 	const defaults = rawDefaults ?? {};
 	for (const field of Object.keys(defaults)) {
-		if (!["interval", "model", "mode", "post", "rexSession", "ignoreBots", "ignoreWip", "ignoreLabels", "onlyAuthors"].includes(field)) throw new Error(`Unknown option "defaults.${field}" in pr-watch.json.`);
+		if (!["interval", "model", "mode", "post", "rexSession", "ignoreBots", "ignoreWip", "ignoreLabels", "onlyAuthors", "reReviewFromReviewWorktree", "models"].includes(field)) throw new Error(`Unknown option "defaults.${field}" in pr-watch.json.`);
 	}
 	const def = {
 		interval: readInterval(defaults, defaultsFile, DEFAULT_INTERVAL),
@@ -180,6 +222,8 @@ export function parsePrWatchConfig(value: unknown, stateDirFallback: string = de
 		ignoreWip: readBoolean(defaults, "ignoreWip", defaultsFile, DEFAULT_IGNORE_WIP),
 		ignoreLabels: readStringArray(defaults, "ignoreLabels", defaultsFile) ?? [],
 		onlyAuthors: readStringArray(defaults, "onlyAuthors", defaultsFile),
+		reReviewFromReviewWorktree: readBoolean(defaults, "reReviewFromReviewWorktree", defaultsFile, DEFAULT_RE_REVIEW_FROM_REVIEW_WORKTREE),
+		models: readReviewModels(defaults, "models", defaultsFile),
 	};
 
 	// Missing "repos" is fine (e.g. an empty file bootstrapped by `/pr-watch add`).
@@ -191,7 +235,7 @@ export function parsePrWatchConfig(value: unknown, stateDirFallback: string = de
 		const file = `repos[${index}]`;
 		if (!isObject(entry)) throw new Error(`${file} must be an object in pr-watch.json.`);
 		for (const field of Object.keys(entry)) {
-			if (!["name", "repo", "path", "interval", "model", "mode", "post", "enabled", "rexSession", "ignoreBots", "ignoreWip", "ignoreLabels", "onlyAuthors"].includes(field)) {
+			if (!["name", "repo", "path", "interval", "model", "mode", "post", "enabled", "rexSession", "ignoreBots", "ignoreWip", "ignoreLabels", "onlyAuthors", "reReviewFromReviewWorktree", "models"].includes(field)) {
 				throw new Error(`Unknown option "${file}.${field}" in pr-watch.json.`);
 			}
 		}
@@ -217,6 +261,8 @@ export function parsePrWatchConfig(value: unknown, stateDirFallback: string = de
 			ignoreWip: readBoolean(entry, "ignoreWip", file, def.ignoreWip),
 			ignoreLabels: readStringArray(entry, "ignoreLabels", file) ?? def.ignoreLabels,
 			onlyAuthors: readStringArray(entry, "onlyAuthors", file) ?? def.onlyAuthors,
+			reReviewFromReviewWorktree: readBoolean(entry, "reReviewFromReviewWorktree", file, def.reReviewFromReviewWorktree),
+			models: readReviewModels(entry, "models", file) ?? def.models,
 		});
 	}
 	return { stateDir, repos };
@@ -245,9 +291,15 @@ export function loadPrWatchConfig(agentDir: string): PrWatchConfig {
 	}
 }
 
-/** Sibling worktree path for a PR: `<parent>/<checkout>-pr<N>`. */
-export function worktreePathFor(checkoutPath: string, prNumber: number): string {
+/** Sibling worktree path for a PR: `<parent>/<checkout>-pr<N>[-<alias>]`. */
+export function worktreePathFor(checkoutPath: string, prNumber: number, alias?: string): string {
 	const parent = path.dirname(checkoutPath);
 	const base = path.basename(path.resolve(checkoutPath));
-	return path.join(parent, `${base}-pr${prNumber}`);
+	return path.join(parent, `${base}-pr${prNumber}${alias ? `-${alias}` : ""}`);
+}
+
+/** The effective review targets for a repo: `models` entries, or the bare `model` as a single unsuffixed target. */
+export function reviewTargets(repo: Pick<RepoConfig, "model" | "models">): ReviewTarget[] {
+	if (repo.models && repo.models.length > 0) return repo.models.map((m) => ({ alias: m.alias, model: m.model }));
+	return [{ model: repo.model }];
 }

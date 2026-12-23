@@ -23,7 +23,7 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isValidRepoSpec, parseGitHubRepoUrl, planAdd, resolveMainCheckout, resolveRemote } from "./add.ts";
-import { loadPrWatchConfig, type PrWatchConfig, type RepoConfig } from "./config.ts";
+import { loadPrWatchConfig, reviewTargets, type PrWatchConfig, type RepoConfig } from "./config.ts";
 import { defaultRuntime, defaultRun, pollRepo } from "./poll.ts";
 import { loadState, stateFile } from "./state.ts";
 import { enableLinger, installTimer, resolvePiBin, timerState, uninstallTimer, timerUnitName } from "./units.ts";
@@ -70,14 +70,16 @@ const HELP_TEXT = [
 	"/pr-watch help                  Show this help",
 	"",
 	"Configuration: <agentDir>/pr-watch.json (repos[] with repo, path, interval, model, mode,",
-	"post, enabled, rexSession, ignoreBots, ignoreWip, ignoreLabels, onlyAuthors;",
+	"post, enabled, rexSession, ignoreBots, ignoreWip, ignoreLabels, onlyAuthors, models;",
 	"top-level defaults and stateDir). See packages/pr-watch/README.md.",
 	"",
-	"Each newly seen PR head SHA gets one review agent (rex tab | tmux window | detached headless pi -p).",
+	"Each newly seen PR head SHA gets one review agent per configured model (rex tab | tmux window |",
+	"detached headless pi -p). With `models`, each alias gets worktree pr<N>-<alias>.",
 	"Dependabot/renovate, draft and WIP PRs, PRs outside onlyAuthors, and PRs carrying ignoreLabels are",
 	"skipped (nothing recorded, so they become eligible once un-ignored).",
-	"Review markdown lands in <stateDir>/reviews/, logs in <stateDir>/logs/. Reviews are never relaunched",
-	"for the same head SHA; a force-push triggers a fresh review. post: true publishes via gh pr review.",
+	"Reviews arrive as the agent's reply (headless: captured in <stateDir>/logs/). A head SHA equal to the",
+	"HEAD of the PR's review worktree is never re-reviewed (no loops when iterating from it).",
+	"post: true publishes via gh pr review.",
 ].join("\n");
 
 /** `/pr-watch add [owner/repo] [name]` — register the repo of the current session (a worktree resolves to its primary checkout). */
@@ -143,7 +145,8 @@ async function handleList(ctx: ExtensionCommandContext, config: PrWatchConfig): 
 			`${repo.name}${repo.enabled ? "" : " (disabled)"}`,
 			`  repo: ${repo.repo}`,
 			`  path: ${repo.path}`,
-			`  every: ${repo.interval}   model: ${repo.model}   mode: ${repo.mode}   post: ${repo.post}${repo.rexSession ? `   rex: ${repo.rexSession}` : ""}${repo.onlyAuthors?.length ? `   onlyAuthors: ${repo.onlyAuthors.join(",")}` : ""}`,
+			`  every: ${repo.interval}   mode: ${repo.mode}   post: ${repo.post}${repo.rexSession ? `   rex: ${repo.rexSession}` : ""}${repo.onlyAuthors?.length ? `   onlyAuthors: ${repo.onlyAuthors.join(",")}` : ""}`,
+			`  models: ${reviewTargets(repo).map((t) => (t.alias ? `${t.alias}=${t.model}` : t.model)).join(", ")}`,
 			timer.installed
 				? `  timer: ${timerUnitName(repo.name)} — enabled ${timer.enabled}, active ${timer.active}`
 				: `  timer: not installed (run /pr-watch install ${repo.name})`,
@@ -206,7 +209,8 @@ async function handlePoll(ctx: ExtensionCommandContext, config: PrWatchConfig, n
 	for (const repo of targets) {
 		const outcome = await pollRepo(repo, config, runtime);
 		for (const launched of outcome.launched) {
-			lines.push(`✓ ${repo.name}: PR #${launched.pr} (${launched.sha}) review started — ${launched.where}`);
+			const tag = launched.alias ? ` [${launched.alias}]` : "";
+			lines.push(`✓ ${repo.name}: PR #${launched.pr} (${launched.sha})${tag} review started — ${launched.where}`);
 		}
 		for (const ignored of outcome.ignored) {
 			lines.push(`– ${repo.name}: PR #${ignored.pr} ignored (${ignored.reason})`);

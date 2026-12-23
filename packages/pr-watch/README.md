@@ -4,7 +4,7 @@ Poll GitHub repos for newly opened (or updated) PRs and start a [pi](https://pi.
 
 Every newly seen PR head SHA gets exactly one review agent. Re-pushes (new head SHA) trigger a fresh review; a PR whose head never moves is never relaunched.
 
-Dependabot and renovate PRs, draft PRs, WIP-titled PRs, PRs carrying configured `ignoreLabels`, and PRs whose authors are outside `onlyAuthors` (when set) are skipped and never recorded — so a PR that stops being ignored (un-drafted, re-labeled) is picked up on the next poll.
+Dependabot and renovate PRs, draft PRs, WIP-titled PRs, PRs carrying configured `ignoreLabels`, and PRs whose authors are outside `onlyAuthors` (when set) are skipped and never recorded. Pushes whose head SHA is the HEAD of the review worktree pr-watch created for the PR are also skipped (see “Avoiding review loops” below) — so a PR that stops being ignored (un-drafted, re-labeled) is picked up on the next poll.
 
 ## How it works
 
@@ -18,10 +18,10 @@ systemd --user timer (per repo, e.g. every 10min)
        └─ launch pi review agent (mode: rex | tmux | headless)
 ```
 
-- State lives in `~/.local/state/pi-pr-watch/state-<name>.json` (override with `stateDir`); reviews go to `reviews/`, headless logs to `logs/`.
+- State lives in `~/.local/state/pi-pr-watch/state-<name>.json` (override with `stateDir`); headless review output goes to `logs/`.
 - Worktrees are **detached** at the PR head. No local branches are created or moved, so delivery branches (`pr<N>`) are never clobbered. Inspect one with `git -C <checkout>-pr<N> status`, remove it with `git worktree remove <checkout>-pr<N>`.
-- An existing `<checkout>-pr<N>` worktree is reused as-is (never force-moved); the review prompt treats `gh pr diff` as the source of truth.
-- The review agent is instructed to treat the PR as untrusted: no build/test execution, no dependency installs, read-only review, output written to a review file.
+- An existing `<checkout>-pr<N>` worktree is reused as-is (never force-moved); the review prompt points at `gh pr diff` as the full change for reference.
+- The review agent treats the PR as trusted (pr-watch only watches repos you added) and replies with the review as markdown: summary, findings, questions, a “complexity vs. value” recommendation, and a verdict. If the repository ships a `pr-review` skill (e.g. `.agents/skills/pr-review` or `.pi/skills/pr-review`), the agent is told to use it; user-level/global `pr-review` skills are ignored. Headless reviews land in `logs/<name>-pr<N>.log`; in rex/tmux the review is printed in the tab.
 
 ## Install
 
@@ -64,21 +64,23 @@ Or reference it from `settings.json` `packages` like the other local packages.
 
 | Field | Meaning |
 |---|---|
-| `stateDir` | Top-level, optional. State/locks/reviews/logs. Default `$XDG_STATE_HOME/pi-pr-watch` or `~/.local/state/pi-pr-watch`. |
+| `stateDir` | Top-level, optional. State/locks/logs. Default `$XDG_STATE_HOME/pi-pr-watch` or `~/.local/state/pi-pr-watch`. |
 | `defaults` | Top-level, optional. Per-field fallbacks for every repo. |
 | `repos[].name` | Stable identifier used for unit names (`pi-pr-watch-<name>.timer`), state files, and the worktree base. Defaults to the repo name. `[a-zA-Z0-9_-]{1,64}`. |
 | `repos[].repo` | `owner/name` as passed to `gh --repo`. |
 | `repos[].path` | Absolute path of the main checkout. Review worktrees are created as siblings: `<dir>/<checkout>-pr<N>`. |
 | `repos[].interval` | systemd time span for `OnUnitActiveSec`, e.g. `5min`, `1h`, `1d`. |
-| `repos[].model` | Passed to `pi --model`, e.g. `google-vertex/gemini-4-neon` or `enmaas/…`. |
-| `repos[].mode` | `rex` (interactive pi in a Rex tab, default), `tmux` (interactive pi in tmux), or `headless` (detached `pi -p`, output to `logs/<name>-pr<N>.log`). |
-| `repos[].post` | `true` = the review agent publishes via `gh pr review <N> --comment --body-file …`. `false` (default) = write `reviews/<name>-pr<N>-<sha>.md` only; a human decides. |
+| `repos[].model` | Passed to `pi --model`, e.g. `google-vertex/gemini-4-neon` or `enmaas/…`. Single reviewer; superseded by `models` when that is non-empty. |
+| `repos[].models` | Array of `{ "alias", "model" }` — one review agent per entry, worktrees named `pr<N>-<alias>`. See “Multiple review models”. Also available in `defaults`. |
+| `repos[].mode` | `rex` (interactive pi in a Rex tab, default), `tmux` (interactive pi in tmux), or `headless` (detached `pi -p`, output to `logs/<name>-pr<N>[-<alias>].log`). |
+| `repos[].post` | `true` = the review agent publishes its review via `gh pr review <N> --comment --body-file …`. `false` (default) = the review is returned as the agent's reply for a human to read and act on; nothing is posted. |
 | `repos[].enabled` | `false` skips polling and is excluded from `install` without a name argument. |
 | `repos[].rexSession` | Rex session to open review tabs in (e.g. `session:01…`). Defaults to `$REX_SESSION` when set, else a dedicated `pi-pr-watch-<name>` Rex session is reused or created. Also available in `defaults`. |
 | `repos[].ignoreBots` | `true` (default) skips dependabot and renovate PRs (`dependabot[bot]`, `app/renovate`, … — matched case-insensitively on the base login). Also available in `defaults`. |
 | `repos[].ignoreWip` | `true` (default) skips draft PRs and PRs whose title is marked WIP (`[WIP]`, `WIP:`, `wip - …`). Also available in `defaults`. |
 | `repos[].ignoreLabels` | Array of labels; any PR carrying at least one is skipped. Case-insensitive. Also available in `defaults`. Example: `["skip-review", "no-ai"]`. |
 | `repos[].onlyAuthors` | Array of GitHub logins; when non-empty, only PRs authored by these users are reviewed. Case-insensitive. Absent/empty = review everyone. Also available in `defaults`. Example: `["kksat"]`. |
+| `repos[].reReviewFromReviewWorktree` | `false` (default): a head SHA equal to the HEAD of the review worktree for the PR is ignored — pushes made from that worktree never re-trigger a review. `true`: those pushes launch a fresh review too. Also available in `defaults`. |
 
 Unknown fields are rejected, like `worktree.json`.
 
@@ -101,6 +103,43 @@ The generated service runs `pi -p --no-session "/pr-watch poll <name>"` with you
 - Requires `gh` (authenticated) and network access. Reviews from fork PRs (`isCrossRepository`) work the same — the diff is fetched fresh from GitHub.
 - Re-running `/pr-watch poll` while one is in flight is refused via a lock file (stale after 60 minutes).
 - Ignored PRs are reported as `PR #N ignored (<reason>)` and are not written to state — un-drafting or re-labeling a PR makes it eligible again. To silence a permanently ignored class of PRs, set `ignoreBots`/`ignoreWip` to `false` or add `ignoreLabels` per repo or in `defaults`.
+
+## Multiple review models
+
+Add a `models` array to review each PR with several models — one review agent (and one worktree) per entry:
+
+```json
+{
+  "repos": [
+    {
+      "name": "sap_operations",
+      "repo": "SAPonRHEL/sap_operations",
+      "path": "/home/you/dev/sap_operations",
+      "models": [
+        { "alias": "neon", "model": "google-vertex/gemini-4-neon" },
+        { "alias": "glm",  "model": "enmaas/rits/zai-org/glm-5-3" },
+        { "alias": "astra", "model": "azure/gpt-6.3-astra" }
+      ]
+    }
+  ]
+}
+```
+
+- Worktrees are `<checkout>-pr<N>-<alias>` (`sap_operations-pr173-neon`, `…-pr173-glm`, …); Rex/tmux tabs are `wt:pr<N>-<alias>`; headless logs are `logs/<name>-pr<N>-<alias>.log`.
+- The bare `model` field keeps working as a single reviewer (worktree `pr<N>`, no suffix). When `models` is non-empty it overrides `model`; absent or empty `models` means the single-target behavior.
+- `models` can also be set in `defaults`.
+- State is keyed per `number@headSha@alias` (`number@headSha` for the bare `model`); the same push re-launches nothing for models that already reviewed that SHA, and each model re-reviews independently.
+- The worktree-push skip applies per alias: a push made from `…-pr173-glm` does not re-trigger the glm review, while neon still re-reviews it.
+- All targets share `mode`, `post`, `rexSession`, `onlyAuthors`, `ignoreLabels`, `ignoreBots`, `ignoreWip`. Per-model modes/posts are intentionally not a thing — keep models as plain reviewers.
+- Aliases: `[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}`, unique per repo/defaults entry (case-insensitive).
+
+## Avoiding review loops
+
+Each new head SHA triggers exactly one review — and the review worktree (`<checkout>-pr<N>`) is detached precisely so it never clobbers delivery branches. But if you iterate on review findings **from inside the review worktree**, every fix commit is a new head SHA, and without a guard pr-watch would launch a fresh review for each one. To prevent that loop, pr-watch never re-reviews an update whose head SHA equals the HEAD of the PR's review worktree (pr-watch never moves that HEAD — equality means you committed and pushed from there). Those pushes are reported as `ignored (updated from its review worktree)` and never recorded.
+
+- Pushes made from any other checkout (including your normal delivery worktree) still re-trigger a review, as expected.
+- To re-review after a push made from the review worktree: set `reReviewFromReviewWorktree: true` per repo or in `defaults`, or push the same commits from another checkout. The review prompt stays anchored to `gh pr diff`, so a re-review always sees the current diff.
+- Existing review tabs are left alone — pr-watch never closes them.
 - Worktrees are intentionally detached; nothing ever force-pushes, resets, or deletes branches. The state file is the only mutable record.
 - PR worktrees do not appear in `/worktree list` (the extension manages none of its checkouts); remove them with plain `git worktree remove`.
 - `post: true` posts a public review comment from your account. Keep it `false` until you trust the model's output.
