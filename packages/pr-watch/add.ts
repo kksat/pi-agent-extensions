@@ -7,6 +7,7 @@ SPDX-FileCopyrightText: 2026 Kirill Satarin (@kksat)
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isValidName } from "./config.ts";
+import type { ReviewModel } from "./config.ts";
 
 export interface RunResult { stdout: string; stderr: string }
 export type Run = (command: string, args: string[], opts?: { cwd?: string; timeout?: number }) => Promise<RunResult>;
@@ -130,4 +131,126 @@ export function planAdd(
 	existing.push({ name, repo: input.repo, path: checkout });
 	config.repos = existing;
 	return { kind: "added", text: `${JSON.stringify(config, null, 2)}\n`, name, repo: input.repo, path: checkout };
+}
+
+/** Candidate model patterns for the interactive picker: enabledModels from settings.json, else the session's scoped models. */
+export function scopedModelCandidates(
+	agentDir: string,
+	scoped?: ReadonlyArray<{ model?: { provider?: string; id?: string } }>,
+): string[] {
+	try {
+		const settings = JSON.parse(fs.readFileSync(path.join(agentDir, "settings.json"), "utf8")) as { enabledModels?: unknown };
+		const enabled = Array.isArray(settings.enabledModels) ? settings.enabledModels : [];
+		const patterns = [...new Set(enabled.filter((p): p is string => typeof p === "string" && p.trim().length > 0).map((p) => p.trim()))];
+		if (patterns.length > 0) return patterns;
+	} catch {
+		// fall back to the session snapshot below
+	}
+	const seen = new Set<string>();
+	for (const sm of scoped ?? []) {
+		const provider = sm?.model?.provider;
+		const id = sm?.model?.id;
+		if (provider && id) seen.add(`${provider}/${id}`);
+	}
+	return [...seen];
+}
+
+export type PlanAddModelResult =
+	| { kind: "added"; text: string; repo: string; added: ReviewModel; targets: ReviewModel[] };
+
+/**
+ * Add a model to a repo's `models` list. The repo's configured `models` list is required in
+ * the effective config (defaults apply); a missing list here means the repo uses the implicit
+ * fallback, which is written out explicitly on first modification.
+ */
+export function planAddModel(
+	input: { configText?: string; repo: string; model: string; alias: string },
+): PlanAddModelResult {
+	const model = input.model.trim();
+	if (!model) throw new Error("Model must be a non-empty string.");
+	const alias = input.alias.trim();
+	if (!isValidName(alias)) throw new Error(`Invalid alias "${alias}"; use [a-zA-Z0-9][a-zA-Z0-9_-]{0,63}.`);
+
+	const raw = input.configText ?? "{}";
+	let json: unknown;
+	try {
+		json = JSON.parse(raw);
+	} catch (error) {
+		throw new Error(`pr-watch.json is not valid JSON; fix it before adding a model: ${(error as Error).message}`);
+	}
+	if (!isObject(json)) throw new Error("pr-watch.json must contain a JSON object.");
+	const config = json as Record<string, unknown>;
+	const repos = Array.isArray(config.repos) ? config.repos.filter(isObject) : [];
+	const entry = repos.find((r) => String(r.name ?? "").toLowerCase() === input.repo.toLowerCase());
+	if (!entry) {
+		throw new Error(`No repo named "${input.repo}" in pr-watch.json (have: ${repos.map((r) => String(r.name ?? "?")).join(", ") || "none"}).`);
+	}
+
+	const models = Array.isArray(entry.models)
+		? (entry.models as unknown[]).filter(isObject).map((m) => ({ alias: String(m.alias ?? ""), model: String(m.model ?? "") }))
+		: [];
+
+	if (models.some((m) => m.alias.toLowerCase() === alias.toLowerCase())) {
+		throw new Error(`Alias "${alias}" is already used in "${entry.name}".`);
+	}
+	const duplicate = models.find((m) => m.model.toLowerCase() === model.toLowerCase());
+	if (duplicate) {
+		throw new Error(`Model "${model}" is already configured in "${entry.name}" as "${duplicate.alias}".`);
+	}
+
+	models.push({ alias, model });
+	entry.models = models;
+	config.repos = repos;
+	return {
+		kind: "added",
+		text: `${JSON.stringify(config, null, 2)}\n`,
+		repo: String(entry.name),
+		added: { alias, model },
+		targets: models,
+	};
+}
+
+/** Remove the model with `alias` from a repo's `models` list. Refuses to remove the last reviewer. */
+export function planRemoveModel(
+	input: { configText?: string; repo: string; alias: string },
+): { kind: "removed"; text: string; repo: string; removed: ReviewModel; targets: ReviewModel[] } {
+	const alias = input.alias.trim();
+	if (!alias) throw new Error("Alias must be a non-empty string.");
+
+	const raw = input.configText ?? "{}";
+	let json: unknown;
+	try {
+		json = JSON.parse(raw);
+	} catch (error) {
+		throw new Error(`pr-watch.json is not valid JSON; fix it before removing a model: ${(error as Error).message}`);
+	}
+	if (!isObject(json)) throw new Error("pr-watch.json must contain a JSON object.");
+	const config = json as Record<string, unknown>;
+	const repos = Array.isArray(config.repos) ? config.repos.filter(isObject) : [];
+	const entry = repos.find((r) => String(r.name ?? "").toLowerCase() === input.repo.toLowerCase());
+	if (!entry) {
+		throw new Error(`No repo named "${input.repo}" in pr-watch.json (have: ${repos.map((r) => String(r.name ?? "?")).join(", ") || "none"}).`);
+	}
+
+	const models = Array.isArray(entry.models)
+		? (entry.models as unknown[]).filter(isObject).map((m) => ({ alias: String(m.alias ?? ""), model: String(m.model ?? "") }))
+		: [];
+	const index = models.findIndex((m) => m.alias.toLowerCase() === alias.toLowerCase());
+	if (index === -1) {
+		throw new Error(`No model with alias "${alias}" in "${entry.name}" (have: ${models.map((m) => m.alias).join(", ") || "none"}).`);
+	}
+	if (models.length <= 1) {
+		throw new Error(`"${entry.name}" would be left with no review models; disable the repo instead (\"enabled\": false).`);
+	}
+
+	const [removed] = models.splice(index, 1);
+	entry.models = models;
+	config.repos = repos;
+	return {
+		kind: "removed",
+		text: `${JSON.stringify(config, null, 2)}\n`,
+		repo: String(entry.name),
+		removed,
+		targets: models,
+	};
 }

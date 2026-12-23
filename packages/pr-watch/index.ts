@@ -12,6 +12,8 @@ SPDX-FileCopyrightText: 2026 Kirill Satarin (@kksat)
  *   /pr-watch uninstall [name] - disable + remove the per-repo timer
  *   /pr-watch poll [name]      - run one poll cycle now (this is what the timer invokes)
  *   /pr-watch add [repo] [name] - add the repo of the current session (worktrees resolve to the primary checkout)
+ *   /pr-watch model [repo]     - interactively add a review model (from scoped models) with an alias
+ *   /pr-watch unmodel [repo] [alias] - interactively remove a review model from a repo
  *   /pr-watch help             - command help
  *
  * Configuration: `<agentDir>/pr-watch.json` — see config.ts for the schema.
@@ -22,8 +24,9 @@ import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-c
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { isValidRepoSpec, parseGitHubRepoUrl, planAdd, resolveMainCheckout, resolveRemote } from "./add.ts";
-import { loadPrWatchConfig, reviewTargets, type PrWatchConfig, type RepoConfig } from "./config.ts";
+import { isValidRepoSpec, parseGitHubRepoUrl, planAdd, planAddModel, planRemoveModel, resolveMainCheckout, resolveRemote, sanitizeName, scopedModelCandidates } from "./add.ts";
+import { isValidName } from "./config.ts";
+import { loadPrWatchConfig, type PrWatchConfig, type RepoConfig } from "./config.ts";
 import { defaultRuntime, defaultRun, pollRepo } from "./poll.ts";
 import { loadState, stateFile } from "./state.ts";
 import { enableLinger, installTimer, resolvePiBin, timerState, uninstallTimer, timerUnitName } from "./units.ts";
@@ -67,11 +70,15 @@ const HELP_TEXT = [
 	"/pr-watch add [owner/repo] [name]   Add the repo of the current session (a worktree session adds its",
 	"                                primary checkout). Infers owner/repo from origin, else the sole remote.",
 	"                                Optional [owner/repo] overrides detection; [name] overrides the id.",
+	"/pr-watch model [repo]          Add a review model to a repo, picked from the scoped models; you",
+	"                                choose the alias (worktree suffix pr<N>-<alias>).",
+	"/pr-watch unmodel [repo] [alias]  Remove a review model from a repo (refuses to remove the last one)",
 	"/pr-watch help                  Show this help",
 	"",
-	"Configuration: <agentDir>/pr-watch.json (repos[] with repo, path, interval, model, mode,",
+	"Configuration: <agentDir>/pr-watch.json (repos[] with repo, path, interval, mode,",
 	"post, enabled, rexSession, ignoreBots, ignoreWip, ignoreLabels, onlyAuthors, models;",
-	"top-level defaults and stateDir). See packages/pr-watch/README.md.",
+	"top-level defaults and stateDir; no bare 'model' — reviewers live in 'models').",
+	"See packages/pr-watch/README.md.",
 	"",
 	"Each newly seen PR head SHA gets one review agent per configured model (rex tab | tmux window |",
 	"detached headless pi -p). With `models`, each alias gets worktree pr<N>-<alias>.",
@@ -81,6 +88,118 @@ const HELP_TEXT = [
 	"HEAD of the PR's review worktree is never re-reviewed (no loops when iterating from it).",
 	"post: true publishes via gh pr review.",
 ].join("\n");
+
+/** `/pr-watch model [repo]` — interactively add a review model (picked from scoped models) with an alias. */
+async function handleModel(ctx: ExtensionCommandContext, repoArg: string | undefined): Promise<void> {
+	if (ctx.mode !== "tui" && ctx.mode !== "rpc") {
+		throw new Error("/pr-watch model needs an interactive session; use the JSON config directly otherwise.");
+	}
+	const agentDir = getAgentDir();
+	const configPath = path.join(agentDir, "pr-watch.json");
+	const raw = fs.existsSync(configPath) ? fs.readFileSync(configPath, "utf8") : undefined;
+
+	let repoName = repoArg;
+	if (!repoName) {
+		let names: string[] = [];
+		try {
+			names = loadPrWatchConfig(agentDir).repos.map((r) => r.name);
+		} catch (error) {
+			throw new Error((error as Error).message);
+		}
+		if (names.length === 0) throw new Error("No repos configured; run /pr-watch add first.");
+		if (names.length === 1) repoName = names[0];
+		else {
+			const picked = await ctx.ui.select("Add the model reviewer to which repo?", names);
+			if (!picked) { say(ctx, "Cancelled."); return; }
+			repoName = picked;
+		}
+	}
+
+	const candidates = scopedModelCandidates(agentDir, ctx.scopedModels);
+	if (candidates.length === 0) {
+		throw new Error("No scoped models configured (enabledModels in settings.json is empty and the session has no scoped models).");
+	}
+	const choice = await ctx.ui.select(`Add a review model to ${repoName}:`, candidates);
+	if (!choice) { say(ctx, "Cancelled."); return; }
+
+	const defaultAlias = sanitizeName(choice.split("/").pop()?.split(":")[0] ?? choice);
+	let alias: string | undefined;
+	for (let attempt = 0; attempt < 3; attempt++) {
+		const input = await ctx.ui.input(`Alias for "${choice}" (worktree suffix pr<N>-<alias>):`, defaultAlias);
+		if (input === undefined) { say(ctx, "Cancelled."); return; }
+		alias = input.trim();
+		if (!isValidName(alias)) {
+			ctx.ui.notify(`Invalid alias "${alias}"; use [a-zA-Z0-9][a-zA-Z0-9_-]{0,63}.`, "warning");
+			continue;
+		}
+		break;
+	}
+	if (!alias) throw new Error("No valid alias provided.");
+
+	const plan = planAddModel({ configText: raw, repo: repoName, model: choice, alias });
+	fs.writeFileSync(configPath, plan.text);
+
+	say(ctx, [
+		`Added "${plan.added.alias}" (${plan.added.model}) to ${repoName}:`,
+		`  reviewers now: ${plan.targets.map((t) => `${t.alias}=${t.model}`).join(", ")}`,
+		`  worktrees: pr<N>-${plan.added.alias}`,
+		"The new target gets its own state key, so it reviews current PR heads on the next poll.",
+	].join("\n"));
+}
+
+/** `/pr-watch unmodel [repo] [alias]` — remove a model from a repo's `models` list (refuses to remove the last one). */
+async function handleUnmodel(ctx: ExtensionCommandContext, repoArg: string | undefined, aliasArg: string | undefined): Promise<void> {
+	if (ctx.mode !== "tui" && ctx.mode !== "rpc") {
+		throw new Error("/pr-watch unmodel needs an interactive session; edit pr-watch.json directly otherwise.");
+	}
+	const agentDir = getAgentDir();
+	const configPath = path.join(agentDir, "pr-watch.json");
+	const raw = fs.existsSync(configPath) ? fs.readFileSync(configPath, "utf8") : undefined;
+
+	let repoName = repoArg;
+	if (!repoName) {
+		let names: string[] = [];
+		try {
+			names = loadPrWatchConfig(agentDir).repos.map((r) => r.name);
+		} catch (error) {
+			throw new Error((error as Error).message);
+		}
+		if (names.length === 0) throw new Error("No repos configured; run /pr-watch add first.");
+		if (names.length === 1) repoName = names[0];
+		else {
+			const picked = await ctx.ui.select("Remove a model from which repo?", names);
+			if (!picked) { say(ctx, "Cancelled."); return; }
+			repoName = picked;
+		}
+	}
+
+	// Resolve the current models of that repo for the alias picker.
+	let currentModels: Array<{ alias: string; model: string }> = [];
+	try {
+		const parsed = JSON.parse(raw ?? "{}") as { repos?: Array<Record<string, unknown>> };
+		const entry = (parsed.repos ?? []).find((r) => String(r.name ?? "").toLowerCase() === repoName!.toLowerCase());
+		if (!entry) throw new Error(`No repo named "${repoName}" in pr-watch.json.`);
+		currentModels = Array.isArray(entry.models) ? (entry.models as Array<{ alias: string; model: string }>).map((m) => ({ alias: String(m.alias ?? ""), model: String(m.model ?? "") })) : [];
+	} catch (error) {
+		throw new Error((error as Error).message);
+	}
+	if (currentModels.length === 0) throw new Error(`Repo "${repoName}" has no models configured.`);
+
+	let alias = aliasArg?.trim();
+	if (!alias) {
+		const picked = await ctx.ui.select(`Remove which model from ${repoName}?`, currentModels.map((m) => `${m.alias} — ${m.model}`));
+		if (!picked) { say(ctx, "Cancelled."); return; }
+		alias = picked.split(" ")[0];
+	}
+
+	const plan = planRemoveModel({ configText: raw, repo: repoName, alias });
+	fs.writeFileSync(configPath, plan.text);
+	say(ctx, [
+		`Removed "${plan.removed.alias}" (${plan.removed.model}) from ${plan.repo}:`,
+		`  reviewers now: ${plan.targets.map((t) => `${t.alias}=${t.model}`).join(", ")}`,
+		"Its worktree and review log are kept on disk; remove with git worktree remove when you want them gone.",
+	].join("\n"));
+}
 
 /** `/pr-watch add [owner/repo] [name]` — register the repo of the current session (a worktree resolves to its primary checkout). */
 async function handleAdd(ctx: ExtensionCommandContext, repoArg: string | undefined, nameArg: string | undefined): Promise<void> {
@@ -146,7 +265,7 @@ async function handleList(ctx: ExtensionCommandContext, config: PrWatchConfig): 
 			`  repo: ${repo.repo}`,
 			`  path: ${repo.path}`,
 			`  every: ${repo.interval}   mode: ${repo.mode}   post: ${repo.post}${repo.rexSession ? `   rex: ${repo.rexSession}` : ""}${repo.onlyAuthors?.length ? `   onlyAuthors: ${repo.onlyAuthors.join(",")}` : ""}`,
-			`  models: ${reviewTargets(repo).map((t) => (t.alias ? `${t.alias}=${t.model}` : t.model)).join(", ")}`,
+			`  models: ${repo.models.map((m) => `${m.alias}=${m.model}`).join(", ")}`,
 			timer.installed
 				? `  timer: ${timerUnitName(repo.name)} — enabled ${timer.enabled}, active ${timer.active}`
 				: `  timer: not installed (run /pr-watch install ${repo.name})`,
@@ -241,11 +360,11 @@ export default function (pi: ExtensionAPI) {
 	const getConfig = (): PrWatchConfig => loadPrWatchConfig(getAgentDir());
 
 	pi.registerCommand("pr-watch", {
-		description: "Watch GitHub repos for new PRs and start pi review agents: list | install [name] | uninstall [name] | poll [name] | add [owner/repo] [name] | help",
+		description: "Watch GitHub repos for new PRs and start pi review agents: list | install [name] | uninstall [name] | poll [name] | add [owner/repo] [name] | model [repo] | unmodel [repo] [alias] | help",
 		getArgumentCompletions: async (prefix: string) => {
 			try {
 				const tokens = prefix.trimStart().split(/\s+/);
-				const subcommands = ["list", "install", "uninstall", "poll", "add", "help"];
+				const subcommands = ["list", "install", "uninstall", "poll", "add", "model", "unmodel", "help"];
 				const completeRepoName = (head: string) => {
 					const cfg = tryConfig();
 					if (!cfg) return [];
@@ -261,7 +380,7 @@ export default function (pi: ExtensionAPI) {
 						.map((sub) => ({ value: sub, label: sub }));
 				}
 				const head = tokens[0].toLowerCase();
-				if (head === "install" || head === "uninstall" || head === "poll") return completeRepoName(head);
+				if (head === "install" || head === "uninstall" || head === "poll" || head === "model" || head === "unmodel") return completeRepoName(head);
 				return [];
 			} catch {
 				// Never propagate into pi's autocomplete pipeline.
@@ -297,13 +416,19 @@ export default function (pi: ExtensionAPI) {
 					case "add":
 						await handleAdd(ctx, name, rest[1]);
 						return;
+					case "model":
+						await handleModel(ctx, name);
+						return;
+					case "unmodel":
+						await handleUnmodel(ctx, name, rest[1]);
+						return;
 					case "help":
 					case "--help":
 					case "-h":
 						say(ctx, HELP_TEXT);
 						return;
 					default:
-						say(ctx, `Unknown subcommand "${sub}". Usage: /pr-watch [list | install [name] | uninstall [name] | poll [name] | add [owner/repo] [name] | help]`, "error");
+						say(ctx, `Unknown subcommand "${sub}". Usage: /pr-watch [list | install [name] | uninstall [name] | poll [name] | add [owner/repo] [name] | model [repo] | unmodel [repo] [alias] | help]`, "error");
 						if (ctx.mode === "print" || ctx.mode === "json") process.exitCode = 1;
 				}
 			} catch (error) {

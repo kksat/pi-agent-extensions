@@ -8,15 +8,15 @@ SPDX-FileCopyrightText: 2026 Kirill Satarin (@kksat)
  * Example:
  * {
  *   "stateDir": "/home/you/.local/state/pi-pr-watch",   // optional
- *   "defaults": { "interval": "10min", "model": "google-vertex/gemini-4-neon",
- *                 "mode": "rex", "post": false },        // optional, shown values are the defaults
+ *   "defaults": { "interval": "10min", "mode": "rex", "post": false,
+ *                 "models": [{ "alias": "gemini-4-neon", "model": "google-vertex/gemini-4-neon" }] },
+ *                                                           // optional, shown values are the defaults
  *   "repos": [
  *     {
  *       "name": "sap_operations",                        // optional; defaults to the repo name
  *       "repo": "SAPonRHEL/sap_operations",              // owner/name (or host/owner/name for GHE) as understood by `gh --repo`
  *       "path": "/home/you/dev/sap_operations",          // main checkout; worktrees are siblings
  *       "interval": "10min",                             // systemd time span, per-repo override
- *       "model": "google-vertex/gemini-4-neon",          // pi --model pattern
  *       "mode": "rex",                                   // rex | tmux | headless
  *       "post": false,                                   // publish the review via `gh pr review` (default: reply only)
  *       "enabled": true,
@@ -26,9 +26,9 @@ SPDX-FileCopyrightText: 2026 Kirill Satarin (@kksat)
  *       "ignoreLabels": ["skip-review", "no-ai"],        // skip PRs carrying any of these labels
  *       "onlyAuthors": ["kksat"],                        // review only PRs by these users (absent/empty = everyone)
  *       "reReviewFromReviewWorktree": false,              // pushes made from the review worktree itself do NOT re-trigger a review (default); set true to re-review those too
- *       "models": [                                       // optional; overrides "model" when non-empty
- *         { "alias": "neon", "model": "google-vertex/gemini-4-neon" },
- *         { "alias": "glm",  "model": "enmaas/rits/zai-org/glm-5-3" }
+ *       "models": [                                       // optional; falls back to defaults, then to gemini-4-neon
+ *         { "alias": "gemini-4-neon", "model": "google-vertex/gemini-4-neon" },
+ *         { "alias": "glm",           "model": "enmaas/rits/zai-org/glm-5-3" }
  *       ]                                                  // each target gets its own worktree pr<N>-<alias>
  *     }
  *   ]
@@ -55,11 +55,11 @@ export interface ReviewModel {
 	/** pi --model pattern for this reviewer. */
 	model: string;
 }
-/** One review target: a bare `model` is supported for backwards compatibility (no suffix). */
-export interface ReviewTarget {
-	alias?: string;
-	model: string;
-}
+
+/** Fallback reviewer when neither defaults nor the repo configures `models`. */
+export const DEFAULT_MODELS: ReviewModel[] = [
+	{ alias: "gemini-4-neon", model: "google-vertex/gemini-4-neon" },
+];
 
 export interface RepoConfig {
 	/** Stable identifier: used for unit names, state files and worktree paths. */
@@ -70,8 +70,6 @@ export interface RepoConfig {
 	path: string;
 	/** systemd time span for OnUnitActiveSec, e.g. "5min", "1h". */
 	interval: string;
-	/** pi --model pattern for the review agent. */
-	model: string;
 	/** rex: interactive pi in a Rex tab; tmux: interactive pi in a tmux window; headless: detached `pi -p` with a log file. */
 	mode: Mode;
 	/** Rex session to open review tabs in. Defaults to $REX_SESSION, then a dedicated `pi-pr-watch-<name>` session. */
@@ -89,8 +87,8 @@ export interface RepoConfig {
 	onlyAuthors?: string[];
 	/** Pushes made from the review worktree itself do NOT re-trigger a review unless this is true (default false). */
 	reReviewFromReviewWorktree: boolean;
-	/** When non-empty, each entry launches its own review in pr<N>-<alias>. Overrides `model`. */
-	models?: ReviewModel[];
+	/** Reviewers; one review agent and worktree per entry. */
+	models: ReviewModel[];
 }
 
 export const DEFAULT_RE_REVIEW_FROM_REVIEW_WORKTREE = false;
@@ -101,7 +99,6 @@ export interface PrWatchConfig {
 	repos: RepoConfig[];
 }
 
-export const DEFAULT_MODEL = "google-vertex/gemini-4-neon";
 export const DEFAULT_INTERVAL = "10min";
 export const DEFAULT_MODE: Mode = "rex";
 export const DEFAULT_POST = false;
@@ -210,11 +207,10 @@ export function parsePrWatchConfig(value: unknown, stateDirFallback: string = de
 	const defaultsFile = "defaults";
 	const defaults = rawDefaults ?? {};
 	for (const field of Object.keys(defaults)) {
-		if (!["interval", "model", "mode", "post", "rexSession", "ignoreBots", "ignoreWip", "ignoreLabels", "onlyAuthors", "reReviewFromReviewWorktree", "models"].includes(field)) throw new Error(`Unknown option "defaults.${field}" in pr-watch.json.`);
+		if (!["interval", "mode", "post", "rexSession", "ignoreBots", "ignoreWip", "ignoreLabels", "onlyAuthors", "reReviewFromReviewWorktree", "models"].includes(field)) throw new Error(`Unknown option "defaults.${field}" in pr-watch.json.`);
 	}
 	const def = {
 		interval: readInterval(defaults, defaultsFile, DEFAULT_INTERVAL),
-		model: readString(defaults, "model", defaultsFile) ?? DEFAULT_MODEL,
 		mode: readMode(defaults, defaultsFile, DEFAULT_MODE),
 		post: readBoolean(defaults, "post", defaultsFile, DEFAULT_POST),
 		rexSession: readString(defaults, "rexSession", defaultsFile),
@@ -223,7 +219,7 @@ export function parsePrWatchConfig(value: unknown, stateDirFallback: string = de
 		ignoreLabels: readStringArray(defaults, "ignoreLabels", defaultsFile) ?? [],
 		onlyAuthors: readStringArray(defaults, "onlyAuthors", defaultsFile),
 		reReviewFromReviewWorktree: readBoolean(defaults, "reReviewFromReviewWorktree", defaultsFile, DEFAULT_RE_REVIEW_FROM_REVIEW_WORKTREE),
-		models: readReviewModels(defaults, "models", defaultsFile),
+		models: readReviewModels(defaults, "models", defaultsFile) ?? DEFAULT_MODELS,
 	};
 
 	// Missing "repos" is fine (e.g. an empty file bootstrapped by `/pr-watch add`).
@@ -235,7 +231,7 @@ export function parsePrWatchConfig(value: unknown, stateDirFallback: string = de
 		const file = `repos[${index}]`;
 		if (!isObject(entry)) throw new Error(`${file} must be an object in pr-watch.json.`);
 		for (const field of Object.keys(entry)) {
-			if (!["name", "repo", "path", "interval", "model", "mode", "post", "enabled", "rexSession", "ignoreBots", "ignoreWip", "ignoreLabels", "onlyAuthors", "reReviewFromReviewWorktree", "models"].includes(field)) {
+			if (!["name", "repo", "path", "interval", "mode", "post", "enabled", "rexSession", "ignoreBots", "ignoreWip", "ignoreLabels", "onlyAuthors", "reReviewFromReviewWorktree", "models"].includes(field)) {
 				throw new Error(`Unknown option "${file}.${field}" in pr-watch.json.`);
 			}
 		}
@@ -252,7 +248,6 @@ export function parsePrWatchConfig(value: unknown, stateDirFallback: string = de
 			repo,
 			path: path.resolve(checkoutPath),
 			interval: readInterval(entry, file, def.interval),
-			model: readString(entry, "model", file) ?? def.model,
 			mode: readMode(entry, file, def.mode),
 			post: readBoolean(entry, "post", file, def.post),
 			enabled: readBoolean(entry, "enabled", file, true),
@@ -298,8 +293,3 @@ export function worktreePathFor(checkoutPath: string, prNumber: number, alias?: 
 	return path.join(parent, `${base}-pr${prNumber}${alias ? `-${alias}` : ""}`);
 }
 
-/** The effective review targets for a repo: `models` entries, or the bare `model` as a single unsuffixed target. */
-export function reviewTargets(repo: Pick<RepoConfig, "model" | "models">): ReviewTarget[] {
-	if (repo.models && repo.models.length > 0) return repo.models.map((m) => ({ alias: m.alias, model: m.model }));
-	return [{ model: repo.model }];
-}

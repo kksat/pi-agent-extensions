@@ -8,7 +8,7 @@ import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { IGNORED_BOT_LOGINS, slug, worktreePathFor, reviewTargets, type PrWatchConfig, type RepoConfig, type ReviewTarget } from "./config.ts";
+import { IGNORED_BOT_LOGINS, slug, worktreePathFor, type PrWatchConfig, type RepoConfig, type ReviewModel } from "./config.ts";
 import {
 	acquireLock,
 	loadState,
@@ -247,7 +247,7 @@ export async function pollRepo(repo: RepoConfig, config: PrWatchConfig, runtime:
 				outcome.ignored.push({ pr: pr.number, reason: ignoreReason });
 				continue;
 			}
-			for (const target of reviewTargets(repo)) {
+			for (const target of repo.models) {
 				if (await isPushFromReviewWorktree(repo, pr, runtime.run, target.alias)) {
 					outcome.ignored.push({ pr: pr.number, reason: `updated from its review worktree${target.alias ? ` (${target.alias})` : ""}` });
 					continue;
@@ -289,12 +289,11 @@ export async function pollRepo(repo: RepoConfig, config: PrWatchConfig, runtime:
 	return outcome;
 }
 
-async function launchReview(repo: RepoConfig, pr: PrInfo, config: PrWatchConfig, runtime: PollRuntime, target: ReviewTarget, worktreePath: string): Promise<string> {
+async function launchReview(repo: RepoConfig, pr: PrInfo, config: PrWatchConfig, runtime: PollRuntime, target: ReviewModel, worktreePath: string): Promise<string> {
 	const prompt = buildReviewPrompt(repo, pr, worktreePath);
-	const suffix = target.alias ? `-${target.alias}` : "";
 	switch (repo.mode) {
 		case "rex": return spawnRex(repo, pr, worktreePath, prompt, runtime.run, runtime.env, target.model, target.alias);
 		case "tmux": return spawnTmux(repo, pr, worktreePath, prompt, runtime.run, runtime.env, target.model, target.alias);
-		case "headless": return spawnHeadlessMode(runtime, repo, pr, worktreePath, prompt, path.join(logsDir(config.stateDir), `${slug(repo.name)}-pr${pr.number}${suffix}.log`), target.model);
+		case "headless": return spawnHeadlessMode(runtime, repo, pr, worktreePath, prompt, path.join(logsDir(config.stateDir), `${slug(repo.name)}-pr${pr.number}-${target.alias}.log`), target.model);
 	}
 }

@@ -9,12 +9,12 @@ import * as path from "node:path";
 import { test, type TestContext } from "node:test";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import {
-	DEFAULT_MODEL,
+	DEFAULT_MODELS,
 	loadPrWatchConfig,
 	parsePrWatchConfig,
 	worktreePathFor,
 } from "./config.ts";
-import { isValidRepoSpec, parseGitHubRepoUrl, planAdd, resolveMainCheckout, resolveRemote, sanitizeName } from "./add.ts";
+import { isValidRepoSpec, parseGitHubRepoUrl, planAdd, planAddModel, planRemoveModel, resolveMainCheckout, resolveRemote, sanitizeName, scopedModelCandidates } from "./add.ts";
 import extension from "./index.ts";
 import { acquireLock, loadState, saveState, stateKey, emptyState } from "./state.ts";
 import { buildReviewPrompt, shellQuote, type PrInfo } from "./prompt.ts";
@@ -35,7 +35,7 @@ test("parsePrWatchConfig applies defaults and requires repos", () => {
 	});
 	assert.equal(cfg.repos.length, 1);
 	assert.equal(cfg.repos[0].name, "r");
-	assert.equal(cfg.repos[0].model, DEFAULT_MODEL);
+	assert.deepEqual(cfg.repos[0].models, DEFAULT_MODELS);
 	assert.equal(cfg.repos[0].mode, "rex");
 	assert.equal(cfg.repos[0].interval, "10min");
 	assert.equal(cfg.repos[0].post, false);
@@ -43,7 +43,6 @@ test("parsePrWatchConfig applies defaults and requires repos", () => {
 	assert.equal(cfg.repos[0].ignoreBots, true);
 	assert.equal(cfg.repos[0].ignoreWip, true);
 	assert.equal(cfg.repos[0].reReviewFromReviewWorktree, false);
-	assert.deepEqual(cfg.repos[0].models, undefined);
 	assert.deepEqual(cfg.repos[0].ignoreLabels, []);
 	assert.equal(cfg.repos[0].onlyAuthors, undefined);
 	assert.equal(cfg.repos[0].rexSession, undefined);
@@ -303,7 +302,7 @@ test("pollRepo skips pushes that originate from the review worktree itself", asy
 	const checkout = path.join(dir, "checkout");
 	fs.mkdirSync(checkout);
 	// A real git repo standing in for the review worktree, HEADed at the new SHA.
-	const reviewWt = path.join(dir, "checkout-pr42");
+	const reviewWt = path.join(dir, "checkout-pr42-gemini-4-neon");
 	fs.mkdirSync(reviewWt);
 	const { execFileSync } = await import("node:child_process");
 	const git = (args: string[], cwd: string) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
@@ -320,7 +319,7 @@ test("pollRepo skips pushes that originate from the review worktree itself", asy
 	const outcome = await pollRepo(config.repos[0], config, runtime);
 	assert.deepEqual(outcome.errors, []);
 	assert.equal(outcome.launched.length, 0);
-	assert.deepEqual(outcome.ignored, [{ pr: 42, reason: "updated from its review worktree" }]);
+	assert.deepEqual(outcome.ignored, [{ pr: 42, reason: "updated from its review worktree (gemini-4-neon)" }]);
 	assert.equal(launched.length, 0);
 
 	// Escape hatch: reReviewFromReviewWorktree re-enables re-review
@@ -525,4 +524,102 @@ test("/pr-watch add registers the primary checkout from inside a worktree", asyn
 	await command.handler?.("add", ctx);
 	assert.match(messages.join("\n"), /Already configured/);
 	assert.equal(JSON.parse(fs.readFileSync(path.join(agentDir, "pr-watch.json"), "utf8")).repos.length, 1);
+});
+
+test("scopedModelCandidates prefers enabledModels from settings.json, falls back to session scope", (t) => {
+	const dir = tempDir(t);
+	fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ enabledModels: ["google-vertex/gemini-4-neon", "enmaas/rits/zai-org/glm-5-3:high", "google-vertex/gemini-4-neon"] }));
+	assert.deepEqual(scopedModelCandidates(dir), ["google-vertex/gemini-4-neon", "enmaas/rits/zai-org/glm-5-3:high"]);
+	// No settings file -> session snapshot is used
+	fs.rmSync(path.join(dir, "settings.json"));
+	assert.deepEqual(scopedModelCandidates(dir, [{ model: { provider: "azure", id: "gpt-6.3-astra" } }, { model: { provider: "enmaas", id: "x" } }]), ["azure/gpt-6.3-astra", "enmaas/x"]);
+	// Empty everything -> empty
+	assert.deepEqual(scopedModelCandidates(dir, []), []);
+});
+
+test("planAddModel adds the first model to a repo", () => {
+	const base = JSON.stringify({ repos: [{ name: "app", repo: "o/r", path: "/abs" }] });
+	const added = planAddModel({ configText: base, repo: "app", model: "enmaas/rits/zai-org/glm-5-3", alias: "glm" });
+	assert.equal(added.kind, "added");
+	if (added.kind !== "added") return;
+	const written = JSON.parse(added.text);
+	assert.deepEqual(written.repos[0].models, [{ alias: "glm", model: "enmaas/rits/zai-org/glm-5-3" }]);
+});
+
+test("planAddModel appends to existing models, rejects duplicates and bad aliases", () => {
+	const base = JSON.stringify({ repos: [{ name: "app", repo: "o/r", path: "/abs", models: [{ alias: "neon", model: "google-vertex/gemini-4-neon" }] }] });
+	const added = planAddModel({ configText: base, repo: "app", model: "enmaas/rits/zai-org/glm-5-3", alias: "glm" });
+	assert.equal(added.kind, "added");
+	if (added.kind === "added") {
+		assert.deepEqual(added.targets.map((t) => t.alias), ["neon", "glm"]);
+	}
+	assert.throws(() => planAddModel({ configText: base, repo: "app", model: "other/model", alias: "NEON" }), /already used/);
+	assert.throws(() => planAddModel({ configText: base, repo: "app", model: "google-vertex/gemini-4-neon", alias: "other" }), /already configured/);
+	assert.throws(() => planAddModel({ configText: base, repo: "app", model: "x/y", alias: "bad name" }), /Invalid alias/);
+	assert.throws(() => planAddModel({ configText: base, repo: "missing", model: "x/y", alias: "glm2" }), /No repo named/);
+	assert.throws(() => planAddModel({ configText: "{ nope", repo: "app", model: "x/y", alias: "glm3" }), /not valid JSON/);
+});
+
+test("/pr-watch model adds the picked scoped model to a repo with no models yet", async (t) => {
+	const dir = tempAgentDir(t, JSON.stringify({ repos: [{ name: "app", repo: "o/r", path: "/abs" }] }));
+	fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ enabledModels: ["google-vertex/gemini-4-neon", "enmaas/rits/zai-org/glm-5-3"] }));
+	const command = collectCommand();
+	const messages: string[] = [];
+	const ctx = {
+		mode: "tui", cwd: "/",
+		ui: {
+			select: async (_title: string, options: string[]) => options[1], // pick glm
+			input: async () => "glm",
+			confirm: async () => { throw new Error("no migration prompt should be shown"); },
+			notify: (msg: string) => messages.push(msg),
+		},
+	} as unknown as ExtensionCommandContext;
+	await command.handler?.("model app", ctx);
+	const written = JSON.parse(fs.readFileSync(path.join(dir, "pr-watch.json"), "utf8"));
+	assert.deepEqual(written.repos[0].models, [{ alias: "glm", model: "enmaas/rits/zai-org/glm-5-3" }]);
+	assert.match(messages.join("\n"), /reviewers now: glm=/);
+});
+
+test("/pr-watch model appends to existing models", async (t) => {
+	const dir = tempAgentDir(t, JSON.stringify({ repos: [{ name: "app", repo: "o/r", path: "/abs", models: [{ alias: "neon", model: "google-vertex/gemini-4-neon" }] }] }));
+	fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ enabledModels: ["google-vertex/gemini-4-neon", "enmaas/rits/zai-org/glm-5-3"] }));
+	const command = collectCommand();
+	const ctx = {
+		mode: "tui", cwd: "/",
+		ui: {
+			select: async (_title: string, options: string[]) => options[1],
+			input: async () => "glm",
+			confirm: async () => true,
+			notify: () => {},
+		},
+	} as unknown as ExtensionCommandContext;
+	await command.handler?.("model", ctx);
+	const written = JSON.parse(fs.readFileSync(path.join(dir, "pr-watch.json"), "utf8"));
+	assert.deepEqual(written.repos[0].models.map((m: { alias: string }) => m.alias), ["neon", "glm"]);
+});
+
+test("/pr-watch unmodel removes a model by alias, refuses to remove the last one", async (t) => {
+	const dir = tempAgentDir(t, JSON.stringify({ repos: [{ name: "app", repo: "o/r", path: "/abs", models: [
+		{ alias: "neon", model: "google-vertex/gemini-4-neon" },
+		{ alias: "glm", model: "enmaas/rits/zai-org/glm-5-3" },
+	] }] }));
+	const command = collectCommand();
+	const messages: string[] = [];
+	const ctx = {
+		mode: "tui", cwd: "/",
+		ui: {
+			select: async () => { throw new Error("alias given; picker must not open"); },
+			input: async () => { throw new Error("not expected"); },
+			confirm: async () => true,
+			notify: (msg: string) => messages.push(msg),
+		},
+	} as unknown as ExtensionCommandContext;
+	await command.handler?.("unmodel app glm", ctx);
+	const written = JSON.parse(fs.readFileSync(path.join(dir, "pr-watch.json"), "utf8"));
+	assert.deepEqual(written.repos[0].models, [{ alias: "neon", model: "google-vertex/gemini-4-neon" }]);
+	assert.match(messages.join("\n"), /Removed "glm"/);
+	// Removing the last reviewer is refused and writes nothing
+	await command.handler?.("unmodel app neon", ctx);
+	const after = JSON.parse(fs.readFileSync(path.join(dir, "pr-watch.json"), "utf8"));
+	assert.deepEqual(after.repos[0].models, [{ alias: "neon", model: "google-vertex/gemini-4-neon" }]);
 });

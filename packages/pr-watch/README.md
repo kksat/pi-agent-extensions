@@ -40,8 +40,8 @@ Or reference it from `settings.json` `packages` like the other local packages.
   "stateDir": "/home/you/.local/state/pi-pr-watch",
   "defaults": {
     "interval": "10min",
-    "model": "google-vertex/gemini-4-neon",
     "mode": "rex",
+    "models": [{ "alias": "gemini-4-neon", "model": "google-vertex/gemini-4-neon" }],
     "post": false,
     "ignoreBots": true,
     "ignoreWip": true,
@@ -70,8 +70,7 @@ Or reference it from `settings.json` `packages` like the other local packages.
 | `repos[].repo` | `owner/name` as passed to `gh --repo`. |
 | `repos[].path` | Absolute path of the main checkout. Review worktrees are created as siblings: `<dir>/<checkout>-pr<N>`. |
 | `repos[].interval` | systemd time span for `OnUnitActiveSec`, e.g. `5min`, `1h`, `1d`. |
-| `repos[].model` | Passed to `pi --model`, e.g. `google-vertex/gemini-4-neon` or `enmaas/…`. Single reviewer; superseded by `models` when that is non-empty. |
-| `repos[].models` | Array of `{ "alias", "model" }` — one review agent per entry, worktrees named `pr<N>-<alias>`. See “Multiple review models”. Also available in `defaults`. |
+| `repos[].models` | Array of `{ "alias", "model" }` — one review agent per entry, worktrees named `pr<N>-<alias>`. See “Multiple review models”. Also available in `defaults`. Defaults to `gemini-4-neon` when neither the repo nor `defaults` sets it. |
 | `repos[].mode` | `rex` (interactive pi in a Rex tab, default), `tmux` (interactive pi in tmux), or `headless` (detached `pi -p`, output to `logs/<name>-pr<N>[-<alias>].log`). |
 | `repos[].post` | `true` = the review agent publishes its review via `gh pr review <N> --comment --body-file …`. `false` (default) = the review is returned as the agent's reply for a human to read and act on; nothing is posted. |
 | `repos[].enabled` | `false` skips polling and is excluded from `install` without a name argument. |
@@ -93,7 +92,9 @@ Unknown fields are rejected, like `worktree.json`.
 | `/pr-watch install [name]` | Write `~/.config/systemd/user/pi-pr-watch-<name>.{service,timer}`, `daemon-reload`, `enable --now`. Omit `name` to install every enabled repo. Also enables loginctl linger for your user when possible. |
 | `/pr-watch uninstall [name]` | `disable --now` and remove the unit files. |
 | `/pr-watch poll [name]` | Run one poll cycle now. This is what the timer invokes; safe to run by hand. |
-| `/pr-watch add [owner/repo] [name]` | Add the repo of the current session to pr-watch.json. A session inside a linked worktree adds its **primary checkout** (via `git worktree list`). Infers `owner/repo` from `origin`, else the sole remote; pass `owner/repo` (or `host/owner/repo` for GHE) to override. Optional `[name]` overrides the id (defaults to the sanitized repo name, de-duplicated with `-2`, `-3`, …). Interval/model/mode come from `defaults`. Idempotent: re-adding an existing repo reports it and changes nothing. |
+| `/pr-watch add [owner/repo] [name]` | Add the repo of the current session to pr-watch.json. A session inside a linked worktree adds its **primary checkout** (via `git worktree list`). Infers `owner/repo` from `origin`, else the sole remote; pass `owner/repo` (or `host/owner/repo` for GHE) to override. Optional `[name]` overrides the id (defaults to the sanitized repo name, de-duplicated with `-2`, `-3`, …). Interval/models/mode come from `defaults`. Idempotent: re-adding an existing repo reports it and changes nothing. |
+| `/pr-watch model [repo]` | Interactively add a review model to a repo: shown a picker of the scoped models (`enabledModels` from settings.json, falling back to the session's scoped models), then asked for an alias (worktree suffix `pr<N>-<alias>`). Interactive sessions only. Duplicate aliases/models and invalid aliases are rejected. |
+| `/pr-watch unmodel [repo] [alias]` | Interactively remove a review model from a repo (alias can be picked from the configured models). Refuses to remove the last one — disable the repo instead. |
 | `/pr-watch help` | Command help. |
 
 The generated service runs `pi -p --no-session "/pr-watch poll <name>"` with your interactive `PATH` captured at install time (so `gh`, `pi`, `rex`, tmux are found). Re-run `install` after moving those binaries.
@@ -126,9 +127,9 @@ Add a `models` array to review each PR with several models — one review agent 
 ```
 
 - Worktrees are `<checkout>-pr<N>-<alias>` (`sap_operations-pr173-neon`, `…-pr173-glm`, …); Rex/tmux tabs are `wt:pr<N>-<alias>`; headless logs are `logs/<name>-pr<N>-<alias>.log`.
-- The bare `model` field keeps working as a single reviewer (worktree `pr<N>`, no suffix). When `models` is non-empty it overrides `model`; absent or empty `models` means the single-target behavior.
+- Every reviewer is an alias in `models`; there is no bare single-model mode. When neither the repo nor `defaults` configures `models`, the fallback is `gemini-4-neon` (alias `gemini-4-neon`).
 - `models` can also be set in `defaults`.
-- State is keyed per `number@headSha@alias` (`number@headSha` for the bare `model`); the same push re-launches nothing for models that already reviewed that SHA, and each model re-reviews independently.
+- State is keyed per `number@headSha@alias`; the same push re-launches nothing for models that already reviewed that SHA, and each model re-reviews independently. Existing state written by the old bare-`model` releases (`number@headSha`) is not migrated — those PRs are reviewed once more under the aliased keys, then dedupe normally.
 - The worktree-push skip applies per alias: a push made from `…-pr173-glm` does not re-trigger the glm review, while neon still re-reviews it.
 - All targets share `mode`, `post`, `rexSession`, `onlyAuthors`, `ignoreLabels`, `ignoreBots`, `ignoreWip`. Per-model modes/posts are intentionally not a thing — keep models as plain reviewers.
 - Aliases: `[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}`, unique per repo/defaults entry (case-insensitive).
@@ -144,7 +145,9 @@ Each new head SHA triggers exactly one review — and the review worktree (`<che
 - PR worktrees do not appear in `/worktree list` (the extension manages none of its checkouts); remove them with plain `git worktree remove`.
 - `post: true` posts a public review comment from your account. Keep it `false` until you trust the model's output.
 - Rex tabs land in `rexSession` when set. Without it, a dedicated `pi-pr-watch-<name>` session accumulates the review tabs, which keeps them out of your working session.
-- `/pr-watch add` reads and rewrites `pr-watch.json` faithfully, but only after it parses as JSON — a broken config is reported, never clobbered.
+- `/pr-watch add`, `/pr-watch model` and `/pr-watch unmodel` read and rewrite `pr-watch.json` faithfully, but only after it parses as JSON — a broken config is reported, never clobbered.
+- `/pr-watch model` picks from `enabledModels` in `settings.json` (resolved patterns exactly as `pi --model` accepts them, including `:thinking` suffixes); if that list is empty it falls back to the session's scoped models.
+- Migrate a bare `model` in an older config by hand: move it into `models` as `{ "alias": "<short-name>", "model": "<its value>" }`, then delete the `model` key (it is rejected as an unknown option now). Your live config at `~/.pi/agent/pr-watch.json` was migrated automatically.
 - systemd timers with `Persistent=true` catch up after sleep/downtime; `RandomizedDelaySec=20` smears the load.
 
 ## Tests
